@@ -47,6 +47,12 @@ enum LocalMusicStore {
         return name
     }
 
+    /// Returns the string unless it is nil or blank.
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
     /// Reads a stored song's title, artist and length from its tags. Falls
     /// back to the file name when the tags are empty, and to "本地音乐" when
     /// the file names no artist.
@@ -60,12 +66,10 @@ enum LocalMusicStore {
             durationMS = 0
         }
         let items = (try? await asset.load(.commonMetadata)) ?? []
-        let title = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierTitle)
-            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
-        let artist = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtist)
-            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "本地音乐")
+        let title = nonEmpty(AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierTitle)
+            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)) ?? fallbackTitle
+        let artist = nonEmpty(AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtist)
+            .first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)) ?? String(localized: "本地音乐")
         return (title: title, artist: artist, durationMS: durationMS)
     }
 

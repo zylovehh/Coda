@@ -144,9 +144,17 @@ struct LocalPlaylistDetailView: View {
 
     /// "网易云 31 首 · QQ 180 首 · 酷狗 20 首 · 本地 5 首", only sources that supplied songs.
     private func providerBreakdown(for playlist: LocalPlaylist) -> String {
-        var parts = MusicProvider.allCases.compactMap { provider in
-            guard let count = playlist.countsByProvider[provider], count > 0 else { return nil }
-            return "\(provider.name) \(count) 首"
+        var parts: [String] = []
+        for provider in MusicProvider.allCases {
+            guard let count = playlist.countsByProvider[provider], count > 0 else { continue }
+            let shortName: String
+            switch provider {
+            case .netease: shortName = "网易云"
+            case .qq: shortName = "QQ"
+            case .kugou: shortName = "酷狗"
+            case .qishui: shortName = "汽水"
+            }
+            parts.append("\(shortName) \(count) 首")
         }
         if playlist.localTrackCount > 0 {
             parts.append("本地 \(playlist.localTrackCount) 首")
