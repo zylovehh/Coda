@@ -1,0 +1,35 @@
+workflows:
+  coda-ios-unsigned:
+    name: Coda iOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Derive version
+        script: |
+          VERSION="${CM_TAG#v}"
+          if [ -z "$VERSION" ]; then VERSION="0.1.8"; fi
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          echo "VERSION=$VERSION BUILD_NUMBER=$BUILD_NUMBER"
+          echo "VERSION=$VERSION" >> $CM_ENV
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> $CM_ENV
+      - name: Build unsigned iOS app
+        script: |
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+      - name: Package unsigned IPA
+        script: |
+          APP="$CM_BUILD_DIR/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP"
+          rm -rf Payload "Coda-iOS-$VERSION.ipa"
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry "Coda-iOS-$VERSION.ipa" Payload
+          ls -lh *.ipa
+    artifacts:
+      - Coda-iOS-*.ipa
