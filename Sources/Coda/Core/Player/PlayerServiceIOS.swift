@@ -1194,6 +1194,25 @@ final class PlayerService: ObservableObject {
                                 localLease: OfflinePlaybackLease? = nil,
                                 skipsLocalCopies: Bool = false,
                                 resumeAt: TimeInterval = 0) async {
+        // A song the user added from a file on this phone has no platform
+        // address: play the copy in the app's local music folder directly,
+        // and never spend a network request on it.
+        if let localURL = LocalMusicStore.fileURL(for: track) {
+            servedQuality = AudioQualityCheck.localTier(url: localURL, bitrate: nil, fallback: .standard)?.rawValue
+            _ = await installResolvedAsset(
+                AVURLAsset(url: localURL),
+                for: track,
+                generation: generation,
+                durationMS: track.durationMS,
+                resumeAt: resumeAt
+            )
+            return
+        }
+        if track.isLocalMusic {
+            // The file was deleted from the app's folder: report it and move on.
+            handleUnplayable(track, reason: String(localized: "本地文件找不到了"))
+            return
+        }
         let settings = SettingsManager.shared
         // Resolve the real highest tier before choosing a local cache key. A
         // lower-tier prefetch must never silently override "always highest".

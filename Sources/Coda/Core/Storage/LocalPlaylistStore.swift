@@ -19,9 +19,13 @@ struct LocalPlaylist: Codable, Identifiable, Hashable {
     }
 
     /// How many of this playlist's songs came from each platform.
+    /// Local files are not from any platform, so they are not counted here.
     var countsByProvider: [MusicProvider: Int] {
-        Dictionary(grouping: tracks, by: { MusicProvider(rawValue: $0.platformSong?.source.rawValue ?? "netease") ?? .netease }).mapValues(\.count)
+        Dictionary(grouping: tracks.filter { !$0.isLocalMusic }, by: { MusicProvider(rawValue: $0.platformSong?.source.rawValue ?? "netease") ?? .netease }).mapValues(\.count)
     }
+
+    /// How many songs in this playlist came from files on this phone.
+    var localTrackCount: Int { tracks.filter(\.isLocalMusic).count }
 }
 
 @MainActor
@@ -59,6 +63,24 @@ final class LocalPlaylistStore: ObservableObject {
     func delete(id: UUID) {
         playlists.removeAll { $0.id == id }
         save()
+    }
+
+    /// Appends tracks that are not already in the playlist (same id = same
+    /// song) and returns how many were actually added. Used when the user
+    /// adds local files: re-adding a file already in the playlist is skipped.
+    @discardableResult
+    func appendTracks(id: UUID, tracks: [Track]) -> Int {
+        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return 0 }
+        var added = 0
+        for track in tracks where !playlists[index].tracks.contains(where: { $0.id == track.id }) {
+            playlists[index].tracks.append(track)
+            added += 1
+        }
+        if added > 0 {
+            playlists[index].updatedAt = Date()
+            save()
+        }
+        return added
     }
 
     private func load() {

@@ -1530,6 +1530,14 @@ final class PlayerService: ObservableObject {
 
     private func resolveAndLoad(_ track: Track, generation: Int,
                                 localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) async {
+        // A song the user added from a file on this phone has no platform
+        // address: play the copy in the app's local music folder directly.
+        // (A local song whose file is gone falls through to the normal
+        // failure path below, which reports it and advances.)
+        if let localURL = LocalMusicStore.fileURL(for: track) {
+            playLocalFile(localURL, lease: nil, for: track, generation: generation, from: resumeAt)
+            return
+        }
         let resolveHighestFirst = SettingsManager.shared.alwaysHighestAudioQuality
             && MusicProviderContext.shared.current == .netease && !usesOfflineQueue
         var sourceError: Error?

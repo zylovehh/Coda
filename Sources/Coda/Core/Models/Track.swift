@@ -55,6 +55,13 @@ struct Track: Codable, Hashable, Identifiable {
     let isCloud: Bool
     /// Some endpoints (cloudsearch, FM) embed the privilege in the track itself.
     let embeddedPrivilege: TrackPrivilege?
+    /// A song the user added from a file on this phone: the file's name
+    /// inside the app's local music folder. Nil for every platform song.
+    /// Playback plays that file directly and never asks a platform for it.
+    let localFileName: String?
+
+    /// True for a song that came from a file on this phone, not a platform.
+    var isLocalMusic: Bool { localFileName != nil }
 
     var artistNames: String { artists.map(\.name).joined(separator: " / ") }
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
@@ -67,6 +74,7 @@ struct Track: Codable, Hashable, Identifiable {
         case dt, duration
         case alia, alias
         case tns, fee, mv, no, cd, noCopyrightRcmd, pc, privilege
+        case localFileName
     }
 
     init(id: Int, song: ProviderSong, artists: [ArtistRef], album: AlbumRef) {
@@ -85,6 +93,29 @@ struct Track: Codable, Hashable, Identifiable {
         noCopyright = false
         isCloud = song.kugouCloud != nil
         embeddedPrivilege = nil
+        localFileName = nil
+    }
+
+    /// A track built from a file the user picked on this phone. Its id is
+    /// derived from the stored file name (see LocalMusicStore.trackID), so
+    /// re-adding the same file finds the same track instead of a duplicate.
+    init(localID: Int, localFileName: String, name: String, artist: String, durationMS: Int) {
+        self.id = localID
+        self.name = name
+        self.platformSong = nil
+        self.artists = [ArtistRef(id: 0, name: artist)]
+        self.album = AlbumRef(id: 0, name: "", picUrl: nil)
+        self.durationMS = durationMS
+        self.alias = []
+        self.transNames = []
+        self.fee = 0
+        self.mvID = 0
+        self.trackNo = 0
+        self.disc = nil
+        self.noCopyright = false
+        self.isCloud = false
+        self.embeddedPrivilege = nil
+        self.localFileName = localFileName
     }
 
     init(from decoder: Decoder) throws {
@@ -111,6 +142,7 @@ struct Track: Codable, Hashable, Identifiable {
             && (try? c.decodeNil(forKey: .noCopyrightRcmd)) == false
         isCloud = c.contains(.pc) && (try? c.decodeNil(forKey: .pc)) == false
         embeddedPrivilege = try? c.decode(TrackPrivilege.self, forKey: .privilege)
+        localFileName = try? c.decode(String.self, forKey: .localFileName)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -130,6 +162,7 @@ struct Track: Codable, Hashable, Identifiable {
         if isCloud { try c.encode([String: String](), forKey: .pc) }
         if noCopyright { try c.encode([String: String](), forKey: .noCopyrightRcmd) }
         try c.encodeIfPresent(embeddedPrivilege, forKey: .privilege)
+        try c.encodeIfPresent(localFileName, forKey: .localFileName)
     }
 }
 
