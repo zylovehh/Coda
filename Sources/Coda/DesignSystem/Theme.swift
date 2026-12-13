@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 /// Design tokens: color, radius, spacing, layout metrics.
@@ -51,6 +52,8 @@ enum Theme {
         static let large: CGFloat = 12
         /// Playlist and album covers, matching the home radar cards.
         static let cover: CGFloat = 22
+        /// Small square artist portraits (shelves, grids, report tiles).
+        static let artist: CGFloat = 12
         static let panel: CGFloat = 20
     }
 
@@ -111,20 +114,21 @@ enum Theme {
         static let detailActionHeight: CGFloat = 56
         static let trackRowHeight: CGFloat = 64
         static let trackArtworkSize: CGFloat = 48
+        /// Home song shelves pack their rows closer than library lists.
+        static let denseTrackRowHeight: CGFloat = 56
+        static let denseTrackArtworkSize: CGFloat = 44
         static let trackRowHorizontalInset = Spacing.control
         /// Align row content, including its internal inset, to the page edge.
         static var trackListInset: CGFloat { contentInset - trackRowHorizontalInset }
-        /// Home song shelves use one column width on Mac, iPad and iPhone:
+        /// Every horizontal song shelf uses one column width on Mac, iPad and iPhone:
         /// the width of a 393pt-wide iPhone's column (393 − 2×8 − 20pt peek).
-        static let homeSongColumnWidth: CGFloat = 357
+        static let songShelfColumnWidth: CGFloat = 357
+        /// Narrow windows shrink the column so it, and the next column's peek, still fit.
+        static func songShelfColumnWidth(available: CGFloat, peek: CGFloat) -> CGFloat {
+            max(1, min(songShelfColumnWidth, available - peek))
+        }
         /// Cover cards everywhere match the home radar cards.
         static let cardSize: CGFloat = 178
-        static func fittedShelfCardSize(availableWidth: CGFloat, leadingInset: CGFloat, spacing: CGFloat = 16) -> CGFloat {
-            let usableWidth = availableWidth - leadingInset - spacing
-            // A zero-width proposal while the split view is resizing still needs one 1pt card.
-            let visibleCount = max(1, Int(ceil((usableWidth + spacing) / (cardSize + spacing))))
-            return max(1, (usableWidth - CGFloat(visibleCount - 1) * spacing) / CGFloat(visibleCount))
-        }
         /// Row height for a shelf of cover cards: artwork, then up to two lines
         /// of title and one of subtitle.
         static let coverShelfHeight: CGFloat = cardSize + 96
@@ -190,6 +194,30 @@ enum AppAnimation {
     static let bouncy = Animation.spring(response: 0.4, dampingFraction: 0.6)
     static let snappy = Animation.spring(response: 0.25, dampingFraction: 0.8)
 
+    /// 左右推入：iPhone 底栏、横屏快捷栏与 Cover Flow 换行共用同一时长和曲线，
+    /// SwiftUI 位移、`CATransition` 推入与 Core Animation 换行因此步调一致。
+    enum PageSlide {
+        static let duration: Double = 0.38
+        static var animation: Animation { .timingCurve(0.32, 0.72, 0, 1, duration: duration) }
+        static var timing: CAMediaTimingFunction { CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1) }
+    }
+
+    /// 界面切换：Mac 上分区切换、Cover Flow 进出与换行一律原地淡入淡出，不左右推入；
+    /// iPhone / iPad 仍沿用 `PageSlide`。SwiftUI 与 Core Animation 两边共用同一时长和曲线。
+    enum PageSwitch {
+        #if os(macOS)
+        static let fades = true
+        static let duration: Double = 0.28
+        static var animation: Animation { .easeInOut(duration: duration) }
+        static var timing: CAMediaTimingFunction { CAMediaTimingFunction(name: .easeInEaseOut) }
+        #else
+        static let fades = false
+        static let duration: Double = PageSlide.duration
+        static var animation: Animation { PageSlide.animation }
+        static var timing: CAMediaTimingFunction { PageSlide.timing }
+        #endif
+    }
+
     static let staggerDelay = 0.04
     static let maxStaggerDelay = 0.4
 
@@ -224,6 +252,41 @@ extension View {
     func compatGlass(interactive: Bool = false, in shape: some Shape) -> some View {
         modifier(CompatibleGlassSurface(shape: shape, interactive: interactive))
     }
+
+    /// Associates a glass control with a morphing identity on OS 26+.
+    @ViewBuilder
+    func compatGlassEffectID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            glassEffectID(id, in: namespace)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+/// Groups nearby floating glass controls so OS 26+ renders shared Liquid Glass
+/// optics and morphing transitions, while older systems pass content through.
+struct CompatGlassGroup<Content: View>: View {
+    var spacing: CGFloat = 10
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
 }
 
 private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
@@ -243,21 +306,21 @@ private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
     @ViewBuilder
     private func nativeOrLegacy(_ content: Content) -> some View {
         #if compiler(<6.2)
-        content.background { LegacyGlassBackground(shape: shape) }
+        content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         #elseif os(macOS)
         if #available(macOS 26.0, *) {
             content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         } else {
-            content.background { LegacyGlassBackground(shape: shape) }
+            content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         }
         #elseif os(iOS)
         if #available(iOS 26.0, *) {
             content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         } else {
-            content.background { LegacyGlassBackground(shape: shape) }
+            content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         }
         #else
-        content.background { LegacyGlassBackground(shape: shape) }
+        content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         #endif
     }
 }

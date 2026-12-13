@@ -12,6 +12,9 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
     var color: Color = .white
     var alignment: NSTextAlignment = .left
     var rounded: Bool = false
+    /// Bumped by seeks and resyncs: forces one full redraw at the new time.
+    /// Recreating the view instead would leave the line blank until it draws.
+    var revision: UInt = 0
     /// The wipe only advances while this reads true; otherwise the line stays
     /// frozen exactly where it was.
     let playing: Bool
@@ -21,14 +24,14 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
         let view = KaraokeLineView()
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    revision: revision, playing: playing)
         return view
     }
 
     func updateNSView(_ view: KaraokeLineView, context: Context) {
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    revision: revision, playing: playing)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: KaraokeLineView, context: Context) -> CGSize? {
@@ -41,14 +44,14 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
         let view = KaraokeLineView()
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    revision: revision, playing: playing)
         return view
     }
 
     func updateUIView(_ view: KaraokeLineView, context: Context) {
         view.update(line: line, words: words, size: size, weight: weight,
                     color: color, alignment: alignment, rounded: rounded,
-                    playing: playing)
+                    revision: revision, playing: playing)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: KaraokeLineView, context: Context) -> CGSize? {
@@ -62,12 +65,7 @@ struct KaraokeLyricLine: PlatformViewRepresentable {
 /// Shared cached typography and animation invalidation for both native hosts.
 @MainActor
 private struct KaraokeLineContent {
-    private var line: LyricLine?
-    private var words: [LyricWord] = []
-    private var style: RubyAttributedString.Style?
-    private var lastQuantizedAlphas: [Int] = []
     private var renderer = KaraokeGlyphRenderer()
-    private var timing: [LyricTimingTextAttribute] = []
     private var inputs: Inputs?
 
     /// Everything that shapes the cached typesetting. SwiftUI calls
@@ -94,10 +92,7 @@ private struct KaraokeLineContent {
                           furigana: SettingsManager.shared.lyricsAnnotation == .furigana)
         guard next != inputs else { return false }
         inputs = next
-        self.line = line
-        self.words = words
-        lastQuantizedAlphas = []
-        style = RubyAttributedString.Style(
+        let style = RubyAttributedString.Style(
             size: size,
             weight: weight.platform,
             color: color,
@@ -106,31 +101,17 @@ private struct KaraokeLineContent {
             alignment: alignment,
             rounded: rounded
         )
-        if let style {
-            renderer.update(line: line, words: words, segments: Self.segments(for: line), style: style)
-        }
-        timing = TimedLyricTextBuilder.attributes(from: words.map {
-            LyricSyllable(text: $0.text, startTime: $0.start, endTime: $0.end)
-        })
+        renderer.update(line: line, words: words, segments: Self.segments(for: line), style: style)
         return true
     }
 
-    mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval) {
-        renderer.draw(in: bounds, context: context, at: time)
+    mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval, scale: CGFloat) {
+        renderer.draw(in: bounds, context: context, at: time, scale: scale)
     }
 
-    /// Skip unchanged frames, while retaining lift continuation and glow tails
-    /// after the last character finishes revealing.
-    mutating func wipeHasMoved(at time: TimeInterval) -> Bool {
-        guard line != nil, !words.isEmpty else { return false }
-        let quantized = timing.flatMap { timing -> [Int] in
-            let state = KaraokeGlyphVisualState.state(timing: timing, at: time)
-            return [state.reveal, state.lift, state.emphasis, state.glow]
-                .map { Int(($0 * 128).rounded()) }
-        }
-        guard quantized != lastQuantizedAlphas else { return false }
-        lastQuantizedAlphas = quantized
-        return true
+    /// The area whose glyphs changed since the last check, or nil.
+    mutating func invalidatedRect(at time: TimeInterval) -> CGRect? {
+        renderer.invalidatedRect(at: time)
     }
 
     /// Measures the line without building glyph tiles. Results are cached:
@@ -184,27 +165,81 @@ private struct KaraokeLineContent {
 
 #if os(macOS)
 /// The host for a karaoke line: draws the line, and runs a display link that
-/// redraws it at up to 30 fps while the wipe is advancing.
+/// redraws the moving glyphs at up to 60 fps while the wipe is advancing.
 final class KaraokeLineView: NSView {
     private var content = KaraokeLineContent()
     private var playing = false
-    private var displayLink: CADisplayLink?
-    private var lastDraw: CFTimeInterval = 0
+    private var displayLink: CADisplayLink? {
+        didSet {
+            if let oldValue, oldValue !== displayLink { FrameMeter.forget(oldValue) }
+            RenderActivity.change("逐字歌词", from: oldValue != nil, to: displayLink != nil)
+        }
+    }
+    private var revision: UInt = 0
+    private let linkTarget = MacKaraokeLineLinkTarget()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        linkTarget.view = self
         wantsLayer = true
+        // Never stretch a stale bitmap while the frame animates.
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layerContentsPlacement = .topLeft
+        matchBackingScale()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    deinit {
+        if displayLink != nil { RenderActivity.change("逐字歌词", from: true, to: false) }
+        displayLink?.invalidate()
+    }
+
+    /// The glyph tiles are 8-bit sRGB. AppKit gives the layer of a view in a
+    /// wide-colour window a 16-bit store, and every 60 fps repaint then
+    /// resamples each tile on the CPU through the 16-bit path. Pin the store to
+    /// 8 bits, which AppKit would otherwise reset whenever it reconfigures it.
+    override func makeBackingLayer() -> CALayer { EightBitLayer() }
+
+    /// AppKit sets the scale only on backing layers it creates itself; a
+    /// custom one stays at 1x and draws the line blurred on Retina screens.
+    private func matchBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        guard let layer, layer.contentsScale != scale else { return }
+        layer.contentsScale = scale
+        needsDisplay = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        matchBackingScale()
+    }
+
+    private final class EightBitLayer: CALayer {
+        override var contentsFormat: CALayerContentsFormat {
+            get { super.contentsFormat }
+            set { super.contentsFormat = .RGBA8Uint }
+        }
+
+        override init() {
+            super.init()
+            contentsFormat = .RGBA8Uint
+        }
+
+        override init(layer: Any) { super.init(layer: layer) }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    }
+
     func update(line: LyricLine, words: [LyricWord], size: CGFloat,
                 weight: Font.Weight, color: Color, alignment: NSTextAlignment,
-                rounded: Bool, playing: Bool) {
+                rounded: Bool, revision: UInt, playing: Bool) {
         let typesettingChanged = content.update(
             line: line, words: words, size: size, weight: weight,
             color: PlatformColor(color), alignment: alignment, rounded: rounded)
         let playingChanged = playing != self.playing
+        let revisionChanged = revision != self.revision
+        self.revision = revision
         if playingChanged {
             self.playing = playing
             if playing {
@@ -214,7 +249,7 @@ final class KaraokeLineView: NSView {
             }
         }
         // A running display link already redraws whenever the wipe moves.
-        if typesettingChanged || playingChanged || !playing { needsDisplay = true }
+        if typesettingChanged || playingChanged || revisionChanged || !playing { needsDisplay = true }
     }
 
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
@@ -228,6 +263,7 @@ final class KaraokeLineView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        matchBackingScale()
         if window == nil {
             stopDisplayLink()
         } else if playing {
@@ -237,13 +273,16 @@ final class KaraokeLineView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        content.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context, at: PlayerService.shared.lyricsCursor.playbackTime)
+        content.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context, at: PlayerService.shared.lyricsCursor.playbackTime,
+                     scale: window?.backingScaleFactor ?? 2)
     }
 
     private func startDisplayLink() {
         guard displayLink == nil else { return }
-        lastDraw = 0
-        let link = displayLink(target: self, selector: #selector(step(_:)))
+        let link = displayLink(target: linkTarget, selector: #selector(MacKaraokeLineLinkTarget.step(_:)))
+        // The link alone sets the cadence: a second timer check here dropped
+        // every callback that arrived a fraction early, halving the rate.
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -253,18 +292,29 @@ final class KaraokeLineView: NSView {
         displayLink = nil
     }
 
-    @objc private func step(_ link: CADisplayLink) {
-        let now = CACurrentMediaTime()
+    fileprivate func step(_ link: CADisplayLink) {
+        FrameMeter.record("逐字歌词", link: link)
         // The drawing surface ticks independently of SwiftUI layout.
-        guard now - lastDraw >= 1.0 / 30 else { return }
-        guard content.wipeHasMoved(at: PlayerService.shared.lyricsCursor.playbackTime) else { return }
-        lastDraw = now
-        needsDisplay = true
+        guard let dirty = content.invalidatedRect(at: PlayerService.shared.lyricsCursor.playbackTime) else { return }
+        let visible = dirty.intersection(bounds)
+        if !visible.isEmpty { setNeedsDisplay(visible) }
     }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize != frame.size
+        super.setFrameSize(newSize)
+        if changed { needsDisplay = true }
+    }
+}
+
+@MainActor
+private final class MacKaraokeLineLinkTarget: NSObject {
+    weak var view: KaraokeLineView?
+    @objc func step(_ link: CADisplayLink) { view?.step(link) }
 }
 #else
 /// The host for a karaoke line: draws the line, and runs a display link that
-/// redraws it at up to 30 fps while the wipe is advancing.
+/// redraws the moving glyphs at up to 60 fps while the wipe is advancing.
 @MainActor
 private final class KaraokeLineLinkTarget: NSObject {
     weak var view: KaraokeLineView?
@@ -274,14 +324,25 @@ private final class KaraokeLineLinkTarget: NSObject {
 final class KaraokeLineView: UIView {
     private var content = KaraokeLineContent()
     private var playing = false
-    private var displayLink: CADisplayLink?
-    private var lastDraw: CFTimeInterval = 0
+    private var displayLink: CADisplayLink? {
+        didSet {
+            if let oldValue, oldValue !== displayLink { FrameMeter.forget(oldValue) }
+            RenderActivity.change("逐字歌词", from: oldValue != nil, to: displayLink != nil)
+        }
+    }
+    private var revision: UInt = 0
+    private var drawnSize = CGSize.zero
     private let linkTarget = KaraokeLineLinkTarget()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
-        contentMode = .redraw
+        // Never stretch a stale bitmap while the frame animates.
+        contentMode = .topLeft
+        // The wipe repaints at up to 60 fps; rasterizing the glyph images,
+        // glows and gradient masks took some 40% of the main thread inside
+        // the Core Animation commit. Recorded here, it is drawn off it.
+        layer.drawsAsynchronously = true
         NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
             name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(resumeRendering),
@@ -292,6 +353,7 @@ final class KaraokeLineView: UIView {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if displayLink != nil { RenderActivity.change("逐字歌词", from: true, to: false) }
         displayLink?.invalidate()
     }
 
@@ -306,11 +368,13 @@ final class KaraokeLineView: UIView {
 
     func update(line: LyricLine, words: [LyricWord], size: CGFloat,
                 weight: Font.Weight, color: Color, alignment: NSTextAlignment,
-                rounded: Bool, playing: Bool) {
+                rounded: Bool, revision: UInt, playing: Bool) {
         let typesettingChanged = content.update(
             line: line, words: words, size: size, weight: weight,
             color: PlatformColor(color), alignment: alignment, rounded: rounded)
         let playingChanged = playing != self.playing
+        let revisionChanged = revision != self.revision
+        self.revision = revision
         if playingChanged {
             self.playing = playing
             if playing {
@@ -320,7 +384,7 @@ final class KaraokeLineView: UIView {
             }
         }
         // A running display link already redraws whenever the wipe moves.
-        if typesettingChanged || playingChanged || !playing { setNeedsDisplay() }
+        if typesettingChanged || playingChanged || revisionChanged || !playing { setNeedsDisplay() }
     }
 
     static func fittedSize(line: LyricLine, size: CGFloat, weight: Font.Weight,
@@ -348,16 +412,19 @@ final class KaraokeLineView: UIView {
         // Core Text draws bottom-up; UIKit hands over a top-down context.
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
-        content.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context, at: PlayerService.shared.lyricsCursor.playbackTime)
+        content.draw(in: bounds.insetBy(dx: 8, dy: 8), context: context, at: PlayerService.shared.lyricsCursor.playbackTime,
+                     scale: max(2, traitCollection.displayScale))
         context.restoreGState()
     }
 
     private func startDisplayLink() {
         guard displayLink == nil, window != nil,
               UIApplication.shared.applicationState != .background else { return }
-        lastDraw = 0
         linkTarget.view = self
         let link = CADisplayLink(target: linkTarget, selector: #selector(KaraokeLineLinkTarget.step(_:)))
+        // The link alone sets the cadence: a second timer check here dropped
+        // every callback that arrived a fraction early, halving the rate.
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -368,10 +435,18 @@ final class KaraokeLineView: UIView {
     }
 
     fileprivate func step(_ link: CADisplayLink) {
-        let now = CACurrentMediaTime()
-        guard now - lastDraw >= 1.0 / 30 else { return }
-        guard content.wipeHasMoved(at: PlayerService.shared.lyricsCursor.playbackTime) else { return }
-        lastDraw = now
+        FrameMeter.record("逐字歌词", link: link)
+        guard let dirty = content.invalidatedRect(at: PlayerService.shared.lyricsCursor.playbackTime) else { return }
+        // The renderer works bottom-up.
+        let visible = CGRect(x: dirty.minX, y: bounds.height - dirty.maxY,
+                             width: dirty.width, height: dirty.height).intersection(bounds)
+        if !visible.isEmpty { setNeedsDisplay(visible) }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.size != drawnSize else { return }
+        drawnSize = bounds.size
         setNeedsDisplay()
     }
 }

@@ -46,7 +46,6 @@ struct NowPlayingView: View {
     @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
     #endif
     #if os(iOS)
-    @Environment(\.nowPlayingBackgroundIsExternal) private var backgroundIsExternal
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     @Environment(\.dismissNowPlayingThenAction) private var dismissNowPlayingThenAction
     #endif
@@ -69,6 +68,13 @@ struct NowPlayingView: View {
     @State private var portraitControlsHeight: CGFloat = 320
     @State private var portraitControlsActivityGeneration = 0
     @State private var portraitControlsInteractionActive = false
+    /// The page kept behind the large artwork. Closing a panel to the artwork
+    /// keeps that panel until its exit finishes; only then do the lyrics load
+    /// behind the artwork, so no switch ever passes through them.
+    @State private var portraitPageBehindArtwork: NowPlayingContentPage = .lyrics
+    /// The artwork state before the current update; onChange refreshes it
+    /// after the render, so a switch away from the artwork still reads true.
+    @State private var portraitArtworkWasShown = false
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     #endif
     @State private var showLyricsOnMobile = false
@@ -84,11 +90,7 @@ struct NowPlayingView: View {
                 NowPlayingTouchShield()
                     .ignoresSafeArea()
                 #endif
-                #if os(iOS)
-                if !backgroundIsExternal { backdrop }
-                #else
                 backdrop
-                #endif
 
                 #if os(iOS)
                 if usesPortraitLayout(size: geo.size) {
@@ -140,7 +142,7 @@ struct NowPlayingView: View {
         .onChange(of: player.currentTrack?.id) { _ in
             if playlistTrack != nil { playlistTrack = player.currentTrack }
             iPadComments = iPadPanel == .comments
-                ? player.currentTrack.map { SongCommentsStore(trackID: $0.id) } : nil
+                ? player.currentTrack.map { SongCommentsStore(track: $0) } : nil
         }
         #if os(macOS)
         .onExitCommand {
@@ -337,7 +339,7 @@ struct NowPlayingView: View {
                 usesPortraitHeaderSizing: true,
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
-                metadataWidth: max(0, width - 72 - 12 - (player.currentTrack == nil ? 0 : 132 + 3 * Theme.Spacing.small)),
+                metadataWidth: max(0, width - 72 - 12 - (player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small)),
                 onAddToPlaylist: togglePlaylistPanel
             )
             .frame(maxWidth: .infinity)
@@ -406,8 +408,13 @@ struct NowPlayingView: View {
         let showsFullControls = iPadPanel == .lyrics && playlistTrack == nil
         let showsArtwork = !showsSingleColumnLyrics && showsFullControls
         let lyricsVisible = !showsArtwork && portraitLyricsEntrancePresented
+        // Lyrics, comments, queue and playlist are independent pages: the
+        // artwork switches straight to a panel and back, never via the lyrics.
+        let contentPage = currentContentPage
+        let displayedPage = showsArtwork ? portraitPageBehindArtwork : contentPage
         let trackID = player.currentTrack?.id
-        let lyricsPrepared = player.lyrics?.isEmpty != false || portraitPreparedLyricsTrackID == trackID
+        let lyricsPrepared = !showsFullControls || player.lyrics?.isEmpty != false
+            || portraitPreparedLyricsTrackID == trackID
         return ZStack(alignment: .bottom) {
             // Keep the lyric viewport alive across artwork toggles. Recreating
             // its native text hosts during the transition stalls the first frames.
@@ -418,7 +425,10 @@ struct NowPlayingView: View {
                 .animation(PortraitPageMotion.header(presented: !showsArtwork, reduced: reducePlayerMotion),
                            value: showsArtwork)
 
-                playbackContentPanel
+                // Pages crossfade only while the panel is on screen; a page
+                // chosen from the artwork is in place before the panel appears.
+                playbackContentPanel(page: displayedPage,
+                                     animated: !showsArtwork && !portraitArtworkWasShown)
                     .environment(\.nowPlayingLyricsPresented, !showsArtwork)
                     .environment(\.nowPlayingLyricsInitialFocusPrepared, {
                         guard player.currentTrack?.id == trackID else { return }
@@ -508,8 +518,14 @@ struct NowPlayingView: View {
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .onChange(of: contentPage) { page in
+            if !showsArtwork { portraitPageBehindArtwork = page }
+        }
+        .onAppear { portraitArtworkWasShown = showsArtwork }
         .onChange(of: showsArtwork) { expanded in
+            portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
+            if !expanded { portraitPageBehindArtwork = contentPage }
             if expanded {
                 portraitLyricsExitStartedAt = .now
                 portraitLyricsEntrancePresented = false
@@ -522,6 +538,12 @@ struct NowPlayingView: View {
                 portraitLyricsEntrancePresented = reversesExit || reducePlayerMotion
                 portraitLyricsEntranceStartedAt = .now
             }
+        }
+        .task(id: showsArtwork) {
+            guard showsArtwork, portraitPageBehindArtwork != .lyrics else { return }
+            do { try await Task.sleep(for: .seconds(0.6)) } catch { return }
+            guard showsArtwork else { return }
+            portraitPageBehindArtwork = .lyrics
         }
         .task(id: PortraitLyricsEntranceID(expanded: showsArtwork, trackID: trackID, prepared: lyricsPrepared)) {
             guard !showsArtwork, !portraitLyricsEntrancePresented else { return }
@@ -622,7 +644,7 @@ struct NowPlayingView: View {
     }
 
     private var portraitMetadataActionsWidth: CGFloat {
-        player.currentTrack == nil ? 0 : 132 + 3 * Theme.Spacing.small
+        player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
     }
 
     private var usesPortraitLyricsInterface: Bool {
@@ -722,7 +744,7 @@ struct NowPlayingView: View {
             HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
-                        iPadComments = SongCommentsStore(trackID: track.id)
+                        iPadComments = SongCommentsStore(track: track)
                     }
                     iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
                     playlistTrack = nil
@@ -760,64 +782,78 @@ struct NowPlayingView: View {
 
     #endif
 
+    private var currentContentPage: NowPlayingContentPage {
+        if let playlistTrack { return .playlist(playlistTrack) }
+        switch iPadPanel {
+        case .lyrics: return .lyrics
+        case .queue: return .queue
+        case .comments: return .comments
+        }
+    }
+
     private var playbackContentPanel: some View {
+        playbackContentPanel(page: currentContentPage, animated: true)
+    }
+
+    /// Shows exactly one page. Only the outgoing and incoming pages take part
+    /// in a switch; nothing else is mounted underneath.
+    private func playbackContentPanel(page: NowPlayingContentPage, animated: Bool) -> some View {
         ZStack {
-            if let track = playlistTrack {
+            switch page {
+            case .playlist(let track):
                 NowPlayingAddToPlaylistColumn(track: track) { playlistTrack = nil }
                     .id(track.id)
                     .transition(.opacity)
-            } else if iPadPanel == .comments, let track = player.currentTrack,
-               let comments = iPadComments, comments.trackID == track.id {
-                SongCommentsColumn(track: track, model: comments)
-                    .id(track.id)
-                    .transition(.opacity)
-            } else if iPadPanel == .queue {
+            case .comments:
+                if let track = player.currentTrack, let comments = iPadComments,
+                   comments.trackID == track.id {
+                    SongCommentsColumn(track: track, model: comments)
+                        .id(track.id)
+                        .transition(.opacity)
+                }
+            case .queue:
                 IOSInlinePlaybackQueueView()
                     .transition(.opacity)
-            } else if hasLyricsColumn || player.lyrics?.isInstrumental == true {
-                lyricsColumn
+            case .lyrics:
+                lyricsPanelContent
                     .transition(.opacity)
-            } else {
-                VStack(spacing: Theme.Spacing.control) {
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 32, weight: .light))
-                    Text("暂无歌词")
-                        .font(.subheadline)
-                }
-                .foregroundStyle(.white.opacity(0.5))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.easeInOut(duration: 0.24), value: iPadPanel)
-        .animation(.easeInOut(duration: 0.24), value: playlistTrack?.id)
+        .animation(animated ? .easeInOut(duration: 0.24) : nil, value: page)
     }
 
-    private struct SplitControlSpacing {
-        // Apple Music's controls have separate gaps rather than one uniform stack gap.
-        var artwork: CGFloat { 32 }
-        var metadata: CGFloat { 12 }
-        var progress: CGFloat { 12 }
-        var transport: CGFloat { 25 }
-        var footer: CGFloat { 2 }
+    @ViewBuilder
+    private var lyricsPanelContent: some View {
+        if hasLyricsColumn || player.lyrics?.isInstrumental == true {
+            lyricsColumn
+        } else {
+            VStack(spacing: Theme.Spacing.control) {
+                Image(systemName: "quote.bubble")
+                    .font(.system(size: 32, weight: .light))
+                Text("暂无歌词")
+                    .font(.subheadline)
+            }
+            .foregroundStyle(.white.opacity(0.5))
+        }
     }
 
     private func iPadRegularLayout(size: CGSize) -> some View {
-        let shortViewport = size.height < 600
-        // Reference screenshot measured in points: 52pt seek, 64pt transport, 32pt volume.
-        let metrics = ControlMetrics(scale: 1)
-        let transportHeight: CGFloat = 64
-        let footerHeight: CGFloat = 44
-        let spacing = SplitControlSpacing()
-        let reservedHeight = spacing.artwork + iPadMetadataHeight + spacing.metadata
-            + metrics.progressHeight + spacing.progress + transportHeight + spacing.transport
-            + metrics.volumeHeight + spacing.footer + footerHeight
-        let layout = NowPlayingSplitGeometry(size: size, reservedLeftHeight: reservedHeight)
+        #if os(macOS)
+        let allowsHidingVolume = true
+        #else
+        let allowsHidingVolume = false
+        #endif
+        // Cover, controls and gaps are solved together so tall viewports
+        // scale and center the column instead of leaving a hole above the footer.
+        let plan = NowPlayingSplitColumnPlan(size: size, metadataHeight: iPadMetadataHeight,
+                                             allowsHidingVolume: allowsHidingVolume)
+        let layout = plan.geometry
+        let footerHeight = plan.footerHeight
         return HStack(spacing: 0) {
-            playbackControlColumn(coverSize: layout.playerWidth, columnWidth: layout.halfWidth,
-                                  spacing: spacing, transportHeight: transportHeight,
-                                  largeMetadata: !shortViewport, controlsWidth: layout.playerWidth,
-                                  metrics: metrics, onAddToPlaylist: togglePlaylistPanel)
-                .frame(height: layout.contentHeight)
+            playbackControlColumn(plan: plan, columnWidth: layout.halfWidth,
+                                  onAddToPlaylist: togglePlaylistPanel)
+                .frame(height: layout.contentHeight, alignment: .top)
             VStack(spacing: Theme.Spacing.small) {
                 playbackContentPanel
                     .environment(\.nowPlayingFlushPanelEdges, true)
@@ -871,7 +907,7 @@ struct NowPlayingView: View {
         let coverSize = max(0, min(layout.playerWidth, contentHeight - rowHeight))
         let content = HStack(spacing: 0) {
             VStack(spacing: 0) {
-                artworkView(size: coverSize)
+                artworkView(size: coverSize, swipesTracks: true)
                     .accessibilityIdentifier("landscapePlayerArtwork")
                 Spacer(minLength: metadataSpacing)
                 NowPlayingTrackInfoRow(onOpenDestination: openTrackDestination,
@@ -967,17 +1003,15 @@ struct NowPlayingView: View {
         HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
-                        iPadComments = SongCommentsStore(trackID: track.id)
+                        iPadComments = SongCommentsStore(track: track)
                     }
                     iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
                     playlistTrack = nil
-                    showLyricsOnMobile = true
                 }
                 .disabled(player.currentTrack == nil)
                 iPadPanelButton("list.bullet", label: "播放队列", selected: iPadPanel == .queue && playlistTrack == nil) {
                     iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
                     playlistTrack = nil
-                    showLyricsOnMobile = true
                 }
                 iPadPanelButton("quote.bubble", label: "歌词", selected: lyricsPanelSelected(singleColumn: singleColumn)) {
                     #if os(macOS)
@@ -1079,31 +1113,37 @@ struct NowPlayingView: View {
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
-    private func playbackControlColumn(coverSize: CGFloat, columnWidth: CGFloat,
-                                       spacing: SplitControlSpacing, transportHeight: CGFloat,
-                                       largeMetadata: Bool, controlsWidth: CGFloat, metrics: ControlMetrics,
+    private func playbackControlColumn(plan: NowPlayingSplitColumnPlan, columnWidth: CGFloat,
                                        onAddToPlaylist: (() -> Void)? = nil) -> some View {
+        let controlsWidth = plan.controlsWidth
+        let trackHeight = 7 * min(1.1, plan.scale)
         return VStack(spacing: 0) {
-            artworkView(size: coverSize)
+            Color.clear.frame(height: plan.topPadding)
+            artworkView(size: plan.coverSize, swipesTracks: true)
                 .accessibilityIdentifier("splitPlayerArtwork")
-                .padding(.bottom, spacing.artwork)
+                .padding(.bottom, plan.artworkGap)
             VStack(spacing: 0) {
                 NowPlayingTrackInfoRow(onOpenDestination: openTrackDestination,
-                                       largeMetadata: largeMetadata, movesMoreToDeviceRow: true,
+                                       largeMetadata: true, movesMoreToDeviceRow: true,
                                        showsMoreBesideFavorite: true,
+                                       metadataScale: plan.scale * iPadMetadataHeight
+                                           / NowPlayingSplitColumnPlan.baseMetadataHeight,
                                        onAddToPlaylist: onAddToPlaylist)
-                    .frame(height: iPadMetadataHeight)
-                    .padding(.bottom, spacing.metadata)
-                NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                                   trackHeight: metrics.trackHeight, tint: playerAccent)
-                    .padding(.bottom, spacing.progress)
-                PlayerTransportControls(width: controlsWidth, height: transportHeight, tint: playerAccent)
-                    .padding(.bottom, spacing.transport)
-                volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
+                    .frame(height: plan.metadataHeight)
+                    .padding(.bottom, plan.metadataGap)
+                NowPlayingScrubber(showsRemainingTime: true, rowHeight: plan.progressHeight,
+                                   trackHeight: trackHeight, tint: playerAccent)
+                    .padding(.bottom, plan.progressGap)
+                PlayerTransportControls(width: controlsWidth, height: plan.transportHeight,
+                                        tint: playerAccent, maxGlyphScale: plan.scale)
+                if plan.showsVolume {
+                    volumeControl(rowHeight: plan.volumeHeight, trackHeight: trackHeight)
+                        .padding(.top, plan.transportGap)
+                }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: controlsWidth)
-            Spacer(minLength: spacing.footer)
+            Spacer(minLength: NowPlayingSplitColumnPlan.minimumFooterGap)
             HStack {
                 CurrentPlaybackDeviceButton()
                     .layoutPriority(-1)
@@ -1181,7 +1221,45 @@ struct NowPlayingView: View {
 
     // MARK: - Views
 
-    private func artworkView(size: CGFloat, cornerRadius: CGFloat? = nil) -> some View {
+    private func artworkView(size: CGFloat, cornerRadius: CGFloat? = nil,
+                             swipesTracks: Bool = false) -> some View {
+        Group {
+            #if os(iOS)
+            if swipesTracks, player.currentTrack != nil {
+                swipeableArtwork(size: size, cornerRadius: cornerRadius)
+            } else {
+                tappableArtwork(size: size, cornerRadius: cornerRadius)
+            }
+            #else
+            tappableArtwork(size: size, cornerRadius: cornerRadius)
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    /// Landscape artwork: swipe left/right to skip, tap to open the album.
+    private func swipeableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
+        let album = player.currentTrack?.album
+        let opensAlbum = album.map { $0.id != 0 && !$0.name.isEmpty } ?? false
+        let canGoPrevious = PlaybackAdvancePlan.previousIndex(
+            queueCount: player.activeQueue.count, currentIndex: player.currentIndex,
+            isFM: player.isFMMode, repeatMode: player.repeatMode) != nil
+        return NowPlayingArtworkSwipe(
+            cardWidth: size,
+            canGoPrevious: canGoPrevious,
+            onOpen: opensAlbum ? { if let id = album?.id { openTrackDestination(.album(id)) } } : nil,
+            onPrevious: { player.previous() },
+            onNext: { player.next() }
+        ) {
+            artworkSurface(size: size, cornerRadius: cornerRadius)
+        }
+        .accessibilityLabel(opensAlbum ? "打开专辑：\(album?.name ?? "")" : "专辑封面")
+        .accessibilityHint("左右滑动切换上一首或下一首")
+    }
+    #endif
+
+    @ViewBuilder
+    private func tappableArtwork(size: CGFloat, cornerRadius: CGFloat?) -> some View {
         Group {
             if let album = player.currentTrack?.album, album.id != 0, !album.name.isEmpty {
                 Button {
@@ -1284,12 +1362,16 @@ struct LyricMainText: View {
 
     var body: some View {
         let words = line.words ?? []
-        let karaoke = isActive && verbatim && !words.isEmpty
-        // The same static typesetting owns row geometry in both modes. Per-
-        // frame karaoke drawing is an overlay and cannot resize the scroll rows.
+        let wordTimed = verbatim && !words.isEmpty
+        let karaoke = isActive && wordTimed
+        // The same static Core Text typesetting owns row geometry in both
+        // modes: SwiftUI's Text may wrap elsewhere, so the line would rewrap
+        // when it activates. The resting ink also keeps one color; brightening
+        // it while it fades out would flash the unsung words.
         LyricText(
             line: line, size: size, weight: weight,
-            color: .white.opacity(isActive ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity))
+            color: .white.opacity(isActive && !wordTimed ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+            coreTextLayout: wordTimed
         )
         .opacity(karaoke ? 0 : 1)
         .overlay(alignment: .topLeading) {
@@ -1351,10 +1433,10 @@ private struct ActiveKaraokeLyricText: View {
         // playback tick or re-lays out LazyVStack during a karaoke wipe.
         KaraokeLyricLine(
             line: line, words: words, size: size, weight: weight,
+            revision: cursor.seekRevision,
             playing: lyricsPresented && player.isPlaying && windowVisibility.isVisible && allowsAnimation
         )
         .padding(-8) // Native drawing reserves room for glow and lifted ascenders.
-        .id(cursor.seekRevision)
     }
 }
 
@@ -1373,7 +1455,19 @@ private struct NowPlayingTrackInfoRow: View {
     var movesMoreToDeviceRow = false
     var showsMoreBesideFavorite = false
     var metadataWidth: CGFloat? = nil
+    /// Split player: metadata text follows the cover scale (Dynamic Type included).
+    var metadataScale: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
+
+    private var titleFont: Font {
+        if let metadataScale { return .system(size: 17 * metadataScale, weight: .semibold) }
+        return usesPortraitHeaderSizing ? .title3.weight(.semibold) : (largeMetadata ? Theme.Typography.cardTitle : Theme.Typography.trackTitle)
+    }
+
+    private var subtitleFont: Font {
+        if let metadataScale { return .system(size: 15 * metadataScale) }
+        return usesPortraitHeaderSizing ? .title3 : Theme.Typography.secondary
+    }
 
     var body: some View {
         Group {
@@ -1396,9 +1490,6 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if let track = player.currentTrack {
-                        if movesMoreToDeviceRow {
-                            addToPlaylistButton
-                        }
                         favoriteButton(for: track)
                         if !movesMoreToDeviceRow || showsMoreBesideFavorite {
                             NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -1421,14 +1512,14 @@ private struct NowPlayingTrackInfoRow: View {
         VStack(alignment: alignment, spacing: usesPortraitHeaderSizing ? 2 : Theme.Spacing.tight) {
             HStack(spacing: 6) {
                 Text(player.currentTrack?.name ?? "")
-                    .font(usesPortraitHeaderSizing ? .title3.weight(.semibold) : (largeMetadata ? Theme.Typography.cardTitle : Theme.Typography.trackTitle))
+                    .font(titleFont)
                     .foregroundStyle(.white)
                     .lineLimit(1)
             }
             if let track = player.currentTrack {
                 NowPlayingTrackDestinationLinks(
                     track: track,
-                    font: usesPortraitHeaderSizing ? .title3 : Theme.Typography.secondary,
+                    font: subtitleFont,
                     color: .white.opacity(0.62),
                     onOpenDestination: onOpenDestination
                 )
@@ -1439,49 +1530,32 @@ private struct NowPlayingTrackInfoRow: View {
         .accessibilityIdentifier("immersiveTrackMetadata")
     }
 
-    private var addToPlaylistButton: some View {
-        Button {
-            if let onAddToPlaylist { onAddToPlaylist() }
-            else { showAddToPlaylist = true }
-        } label: {
-            Image("PlaylistAdd")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 22, height: 22)
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .background {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(.white.opacity((playlistPanelSelected || showAddToPlaylist) ? 0.16 : 0))
-                        .padding(3)
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .accessibilityAddTraits((playlistPanelSelected || showAddToPlaylist) ? .isSelected : [])
-        .accessibilityLabel("添加到歌单")
-        .accessibilityIdentifier("iPadAddToPlaylistButton")
-    }
-
+    /// 「收藏」 replaces the separate heart and add-to-playlist buttons; it
+    /// opens every playlist of the user's, 「我喜欢」 included.
     private func favoriteButton(for track: Track) -> some View {
-        PlayerFavoriteButton(trackID: track.id, size: 22, side: 44, tint: .white)
-            .accessibilityIdentifier("immersiveFavoriteButton")
+        PlayerFavoriteButton(
+            track: track, size: 22, side: 44, tint: .white,
+            isSelected: playlistPanelSelected || showAddToPlaylist,
+            onOpen: { if let onAddToPlaylist { onAddToPlaylist() } else { showAddToPlaylist = true } }
+        )
+        .accessibilityIdentifier("iPadAddToPlaylistButton")
     }
 }
 
 struct NowPlayingTrackMoreMenu: View {
     @EnvironmentObject private var player: PlayerService
     let track: Track
-    var tint: Color = .white.opacity(0.88)
+    var tint: Color = .white
     var accessibilityID = "immersiveMoreMenu"
     var showsLyricsAdjustment = true
     var showsPlaybackControls = false
     var showsPlaybackPanels = false
     var usesPortraitStyle = true
+    var compactButtonSize: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var mode = AggregateMode.shared
 
     #if os(macOS)
     @EnvironmentObject private var settings: SettingsManager
@@ -1489,6 +1563,11 @@ struct NowPlayingTrackMoreMenu: View {
     #endif
 
     var body: some View {
+        menu
+    }
+
+    @ViewBuilder
+    private var menu: some View {
         #if os(macOS)
         Button { showsMorePopover.toggle() } label: {
             moreButtonLabel
@@ -1542,10 +1621,13 @@ struct NowPlayingTrackMoreMenu: View {
     }
 
     private var moreButtonLabel: some View {
-        Image(systemName: "ellipsis")
-            .font(usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium))
-            .foregroundStyle(usesPortraitStyle ? .white : tint)
-            .frame(width: usesPortraitStyle ? 40 : 44, height: usesPortraitStyle ? 40 : 44)
+        let side = compactButtonSize ?? (usesPortraitStyle ? 40 : 44)
+        return Image(systemName: "ellipsis")
+            .font(compactButtonSize != nil
+                  ? .system(size: 16.5, weight: .semibold)
+                  : (usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium)))
+            .foregroundStyle(tint)
+            .frame(width: side, height: side)
             .contentShape(Circle())
     }
 
@@ -1750,7 +1832,7 @@ struct NowPlayingTrackMoreMenu: View {
 
 
 #if os(macOS)
-private struct LyricsMoreMenuRowStyle: ButtonStyle {
+struct LyricsMoreMenuRowStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1764,6 +1846,12 @@ private struct LyricsMoreMenuRowStyle: ButtonStyle {
 #endif
 
 // MARK: - Scrubber (white-on-dark variant)
+
+/// What the scrubber's refresh task depends on; a change restarts it.
+private struct ScrubberTick: Equatable {
+    var interval: TimeInterval
+    var running: Bool
+}
 
 struct NowPlayingScrubber: View {
     var showsRemainingTime = false
@@ -1782,6 +1870,9 @@ struct NowPlayingScrubber: View {
     @State private var dragDuration: TimeInterval = 0
     @State private var dragTrackID: Int?
     @State private var cancelledDuringGesture = false
+    @State private var tick: UInt = 0
+    /// The quality badge's drawn capsule in the row; `.null` when hidden.
+    @State private var qualityBadgeFrame: CGRect = .null
 
     private var updatesContinuously: Bool {
         player.isPlaying && !player.isBuffering && !isDragging
@@ -1789,29 +1880,53 @@ struct NowPlayingScrubber: View {
     }
 
     var body: some View {
-        // Read the engine clock on the display schedule without publishing
-        // per-frame playback updates to the rest of the player. Capped at
-        // 30 fps: on a ProMotion display an uncapped TimelineView re-renders
-        // this subtree 120 times a second — GeometryReader, slider shapes,
-        // two time labels, plus an engine position read per frame — which is
-        // what made playback feel laggy. 30 fps is smooth for a progress bar
-        // and matches the fluid background and the karaoke lines.
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !updatesContinuously)) { _ in
+        // Read the engine clock without publishing per-frame playback updates
+        // to the rest of the player; see `refreshInterval(width:)` for the rate.
+        // No TimelineView: on macOS a running one, whatever its schedule, kept
+        // the hosting view re-laying out the whole window on every display
+        // frame for as long as music played. A sleeping task bumps `tick`, and
+        // reading it here re-runs this body, which samples the live clock.
+        let _ = tick
+        GeometryReader { geo in
+            let interval = refreshInterval(width: geo.size.width)
             let duration = isDragging ? dragDuration : player.duration
             let position = isDragging ? dragProgress : player.livePlaybackTime
             let elapsed = position.isFinite ? max(position, 0) : clock.progress
             let fraction = duration.isFinite && duration > 0 ? min(elapsed / duration, 1) : 0
-            scrubber(fraction: fraction, elapsed: elapsed)
+            scrubber(fraction: fraction, elapsed: elapsed, size: geo.size)
+                #if os(iOS)
+                // iOS 16: a finger's ~30pt contact radius on the quality badge
+                // reaches the seek bar right above it, so the touch lands on
+                // the slider (which ignores touches starting outside it) and
+                // the badge's Button never fires; a Pencil tap still works.
+                // This row is not on the badge's hit path, so when the badge
+                // takes the tap itself (Pencil, iOS 17+) this does not run.
+                // Only a tap whose point is on the drawn badge counts.
+                .contentShape(Rectangle())
+                .simultaneousGesture(SpatialTapGesture(coordinateSpace: .named(NowPlayingQualityControl.rowSpace)).onEnded { value in
+                    guard showsQualityControl, qualityBadgeFrame.contains(value.location) else { return }
+                    NowPlayingQualityControl.open(player: player)
+                })
+                #endif
+                .task(id: ScrubberTick(interval: interval, running: updatesContinuously)) {
+                    guard updatesContinuously else { return }
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(interval))
+                        guard !Task.isCancelled else { return }
+                        self.tick &+= 1
+                    }
+                }
         }
         .frame(height: rowHeight)
         // Keep quality controls outside the seek gesture's subtree.
         .overlay(alignment: .bottom) {
             if showsQualityControl {
-                NowPlayingQualityControl()
-                    .frame(width: 148, height: 24)
-                    .contentShape(Rectangle())
+                NowPlayingQualityControl(visibleFrame: $qualityBadgeFrame)
+                    .frame(width: NowPlayingQualityControl.slotSize.width,
+                           height: NowPlayingQualityControl.slotSize.height)
             }
         }
+        .coordinateSpace(name: NowPlayingQualityControl.rowSpace)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nowPlayingProgress")
         .onChange(of: player.currentTrack?.id) { _ in
@@ -1823,52 +1938,61 @@ struct NowPlayingScrubber: View {
         .onDisappear { cancelScrubbing() }
     }
 
-    private func scrubber(fraction: Double, elapsed: TimeInterval) -> some View {
-        GeometryReader { geo in
-            VStack(spacing: 5) {
-                PlayerSlider(fraction: fraction, fillColor: tint,
-                             trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
-                             trackHeight: trackHeight, onChanged: { value in
-                    guard !cancelledDuringGesture else { return }
-                    if !isDragging {
-                        guard player.duration.isFinite, player.duration > 0 else { return }
-                        dragDuration = player.duration
-                        dragTrackID = player.currentTrack?.id
-                        isDragging = true
-                        player.isScrubbing = true
-                    }
-                    guard dragTrackID == player.currentTrack?.id else {
-                        cancelledDuringGesture = true
-                        cancelScrubbing()
-                        return
-                    }
-                    dragProgress = value * dragDuration
-                }, onEnded: { value in
-                    if isDragging, dragTrackID == player.currentTrack?.id {
-                        player.seek(to: value * dragDuration)
-                    }
+    private func scrubber(fraction: Double, elapsed: TimeInterval, size: CGSize) -> some View {
+        VStack(spacing: 5) {
+            PlayerSlider(fraction: fraction, fillColor: tint,
+                         trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
+                         trackHeight: trackHeight, onChanged: { value in
+                guard !cancelledDuringGesture else { return }
+                if !isDragging {
+                    guard player.duration.isFinite, player.duration > 0 else { return }
+                    dragDuration = player.duration
+                    dragTrackID = player.currentTrack?.id
+                    isDragging = true
+                    player.isScrubbing = true
+                }
+                guard dragTrackID == player.currentTrack?.id else {
+                    cancelledDuringGesture = true
                     cancelScrubbing()
-                    cancelledDuringGesture = false
-                }, onCancelled: {
-                    cancelScrubbing()
-                    cancelledDuringGesture = false
-                })
-                .frame(height: 24)
-                // The dock title is centered 9.5pt above the summary's midpoint.
-                .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
+                    return
+                }
+                dragProgress = value * dragDuration
+            }, onEnded: { value in
+                if isDragging, dragTrackID == player.currentTrack?.id {
+                    player.seek(to: value * dragDuration)
+                }
+                cancelScrubbing()
+                cancelledDuringGesture = false
+            }, onCancelled: {
+                cancelScrubbing()
+                cancelledDuringGesture = false
+            })
+            .frame(height: 24)
+            // The dock title is centered 9.5pt above the summary's midpoint.
+            .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
 
-                if !alignsWithTrackSummary {
-                    timeLabels(elapsed: elapsed)
-                }
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .overlay {
-                if alignsWithTrackSummary {
-                    // Match the dock's 18pt title + 3pt gap above its 16pt artist line.
-                    timeLabels(elapsed: elapsed).offset(y: (18 + 3) / 2)
-                }
+            if !alignsWithTrackSummary {
+                timeLabels(elapsed: elapsed)
             }
         }
+        .frame(width: size.width, height: size.height)
+        .overlay {
+            if alignsWithTrackSummary {
+                // Match the dock's 18pt title + 3pt gap above its 16pt artist line.
+                timeLabels(elapsed: elapsed).offset(y: (18 + 3) / 2)
+            }
+        }
+    }
+
+    /// Steps the fill about half a point (a pixel on Retina) at a time: a
+    /// four-minute song on a 400 pt bar moves under 2 pt a second, so a fixed
+    /// 30 Hz spent most ticks re-rendering and re-laying out the window for no
+    /// visible change. Never slower than the time labels need, never faster
+    /// than 30 Hz.
+    private func refreshInterval(width: CGFloat) -> TimeInterval {
+        let duration = player.duration
+        guard duration.isFinite, duration > 0, width > 0 else { return 1.0 / 30 }
+        return min(max(duration / Double(width) * 0.5, 1.0 / 30), 0.25)
     }
 
     private func timeLabels(elapsed: TimeInterval) -> some View {
@@ -1904,6 +2028,7 @@ struct NowPlayingScrubber: View {
 /// Shared by the iPad/iPhone detail controls and the desktop detail menu.
 private struct LyricsSourceMenu: View {
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var plugins = PluginManager.shared
 
     private var selectedSourceTitle: String {
         let mode = LyricsSource.saved(for: player.currentTrack?.id ?? 0)
@@ -1914,9 +2039,14 @@ private struct LyricsSourceMenu: View {
         return "当前：\(source.title) · \(format)"
     }
 
+    private var sources: [LyricsSource] {
+        _ = plugins.lyricProviders
+        return LyricsSource.menuSources(including: [player.lyricsSource, player.resolvedLyricsSource].compactMap { $0 })
+    }
+
     var body: some View {
         Menu {
-            ForEach(LyricsSource.allCases) { source in
+            ForEach(sources) { source in
                 Button {
                     Task { await player.selectLyricsSource(source) }
                 } label: {
@@ -1926,6 +2056,7 @@ private struct LyricsSourceMenu: View {
                         Text(source.title)
                     }
                 }
+                .disabled(player.lyricsSourcesWithoutLyrics.contains(source))
             }
             if !selectedSourceTitle.isEmpty {
                 Divider()
@@ -1947,6 +2078,11 @@ private struct PortraitControlsHeightKey: PreferenceKey {
     }
 }
 #endif
+
+enum NowPlayingContentPage: Equatable {
+    case lyrics, queue, comments
+    case playlist(Track)
+}
 
 private struct PlaylistPanelSelectedKey: EnvironmentKey {
     static let defaultValue = false

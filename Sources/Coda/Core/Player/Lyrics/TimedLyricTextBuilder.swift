@@ -133,10 +133,6 @@ enum TimedLyricTextBuilder {
         let characterIndex: Int
         let characterCount: Int
 
-        var isLineBreak: Bool {
-            text == "\n" || text == "\r" || text == "\r\n"
-        }
-
         var isWhitespace: Bool {
             text.allSatisfy(\.isWhitespace)
         }

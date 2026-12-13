@@ -159,13 +159,12 @@ enum AppleMusicPlaylistParser {
 /// platform's tracks, so the songs found are saved as one local playlist
 /// named "Apple" instead — each song remembers the platform it came from
 /// (Track.platformSong) and playback resolves it through that platform.
-/// Searching goes through each platform's own saved account
-/// (UnblockSessionPool), so the active account, the current platform and
-/// playback are never touched.
+/// Searching runs in each platform's own scope through its saved
+/// account, so the active account, the current platform and playback are
+/// never touched.
 @MainActor
 final class AppleMusicPlaylistImporter: ObservableObject {
     static let playlistName = "Apple"
-    private static let searchLimit = 10
 
     struct Outcome {
         let playlistTitle: String
@@ -181,12 +180,12 @@ final class AppleMusicPlaylistImporter: ObservableObject {
     }
 
     func loggedInProviders() -> [MusicProvider] {
-        MusicProvider.allCases.filter { UnblockSessionPool.shared.hasAccount($0) }
+        PlaylistMergeEngine.mergeProviders.filter { PlaylistMergeEngine.hasAccount($0) }
     }
 
     func importPlaylist(from url: URL, preferredProvider: MusicProvider,
                         onProgress: @escaping @MainActor (Int, Int) -> Void) async throws -> Outcome {
-        guard UnblockSessionPool.shared.hasAccount(preferredProvider) else {
+        guard PlaylistMergeEngine.hasAccount(preferredProvider) else {
             throw AppleMusicPlaylistImportError.notLoggedIn(preferredProvider)
         }
         let playlist = try await AppleMusicPlaylistParser.fetch(url: url)
@@ -194,6 +193,9 @@ final class AppleMusicPlaylistImporter: ObservableObject {
         // Preferred platform first, then every other logged-in platform.
         // A platform the user has not logged in to is skipped silently.
         let providers = [preferredProvider] + loggedInProviders().filter { $0 != preferredProvider }
+        for provider in providers {
+            await PlaylistMergeEngine.prepareSession(for: provider)
+        }
         var matched: [MatchedSong] = []
         var missing: [AppleMusicPlaylistSong] = []
         var seenTrackIDs = Set<Int>()
@@ -215,8 +217,8 @@ final class AppleMusicPlaylistImporter: ObservableObject {
         }
         guard !matched.isEmpty else { throw AppleMusicPlaylistImportError.nothingMatched(playlist.songs.count) }
         let tracks = matched.map(\.track)
-        let counts = Dictionary(grouping: tracks, by: { MusicProvider(rawValue: $0.platformSong?.source.rawValue ?? "netease") ?? .netease }).mapValues(\.count)
-        LocalPlaylistStore.shared.upsert(name: Self.playlistName, tracks: tracks)
+        let counts = Dictionary(grouping: tracks, by: \.provider).mapValues(\.count)
+        _ = LocalPlaylistStore.shared.upsert(name: Self.playlistName, tracks: tracks)
         return Outcome(playlistTitle: playlist.title, preferredProvider: preferredProvider,
                        countsByProvider: counts, imported: matched.count, missing: missing)
     }
@@ -224,68 +226,31 @@ final class AppleMusicPlaylistImporter: ObservableObject {
     // MARK: - Matching
 
     private func match(_ song: AppleMusicPlaylistSong, on provider: MusicProvider) async -> MatchedSong? {
-        let query = UnblockQuery(origin: provider, title: song.title,
-                                 artists: song.artist.isEmpty ? [] : [song.artist],
-                                 album: song.album, durationMS: song.durationMS)
-        do {
-            switch provider {
-            case .netease:
-                let client = UnblockSessionPool.shared.neteaseClient()
-                let data = try await client.eapi("/cloudsearch/pc", [
-                    "s": query.keyword, "type": NeteaseAPI.SearchType.songs.rawValue,
-                    "limit": Self.searchLimit, "offset": 0, "total": true,
-                ])
-                let songs = try client.decoded(NeteaseAPI.SearchResponse.self, from: data).result?.songs ?? []
-                let candidates = songs.map {
-                    UnblockCandidate(title: $0.name, artist: $0.artistNames, album: $0.album.name,
-                                     durationMS: $0.durationMS, payload: $0)
-                }
-                guard let best = pick(query, song: song, candidates: candidates) else { return nil }
-                return MatchedSong(track: best)
-            case .qq:
-                let songs = try await UnblockSessionPool.shared.qqAPI().searchSongs(keyword: query.keyword, limit: Self.searchLimit)
-                return try await matchProviderSongs(song, query: query, songs: songs)
-            case .kugou:
-                let songs = try await UnblockSessionPool.shared.kugouAPI().searchSongs(keyword: query.keyword, limit: Self.searchLimit)
-                return try await matchProviderSongs(song, query: query, songs: songs)
-            case .qishui:
-                guard let api = UnblockSessionPool.shared.qishuiAPI() else { return nil }
-                let page = try await api.search(keyword: query.keyword, type: .songs, limit: Self.searchLimit, offset: 0)
-                return try await matchProviderSongs(song, query: query, songs: page.songs)
-            }
-        } catch {
-            // A failed search counts as "not found", never as a fatal error.
-            return nil
-        }
-    }
-
-    private func matchProviderSongs(_ song: AppleMusicPlaylistSong, query: UnblockQuery,
-                                    songs: [ProviderSong]) async throws -> MatchedSong? {
-        let candidates = songs.map {
-            UnblockCandidate(title: $0.name, artist: $0.artists, album: $0.album,
-                             durationMS: Int($0.duration * 1000), payload: $0)
-        }
-        guard let best = pick(query, song: song, candidates: candidates) else { return nil }
-        guard let track = try PlatformMusicAPI.shared.tracks([best]).first else { return nil }
-        return MatchedSong(track: track)
+        let query = AudioSourceQuery(origin: provider, title: song.title,
+                                     artists: song.artist.isEmpty ? [] : [song.artist],
+                                     album: song.album, durationMS: song.durationMS)
+        // A failed search counts as "not found", never as a fatal error.
+        let songs = await PlaylistMergeEngine.searchSongs(query, on: provider)
+        guard let best = pick(query, song: song, candidates: PlaylistMergeEngine.candidates(songs)) else { return nil }
+        return MatchedSong(track: best)
     }
 
     /// Strict title + artist + duration match first. Only when the Apple page
     /// gave no artist at all does title + duration decide, so a wrong version
     /// never sneaks into the playlist on a known artist.
-    private func pick<Payload>(_ query: UnblockQuery, song: AppleMusicPlaylistSong,
-                               candidates: [UnblockCandidate<Payload>]) -> Payload? {
+    private func pick(_ query: AudioSourceQuery, song: AppleMusicPlaylistSong,
+                      candidates: [AudioSourceCandidate<Track>]) -> Track? {
         if let best = AudioSourceTrackMatcher.best(query, in: candidates) { return best }
         guard song.artist.isEmpty else { return nil }
-        let wanted = AudioSourceTrackMatcher.normalized(song.title)
-        let wantedStripped = AudioSourceTrackMatcher.normalized(AudioSourceTrackMatcher.stripped(song.title))
+        let wanted = RecordingMatcher.normalized(song.title)
+        let wantedBase = RecordingTitle(song.title).base
+        let durationCapMS = Int(RecordingMatcher.Policy.playback.durationCap * 1000)
         return candidates
             .filter {
-                let title = AudioSourceTrackMatcher.normalized($0.title)
-                let stripped = AudioSourceTrackMatcher.normalized(AudioSourceTrackMatcher.stripped($0.title))
-                return title == wanted || stripped == wantedStripped
+                RecordingMatcher.normalized($0.title) == wanted
+                    || RecordingTitle($0.title).base == wantedBase
             }
-            .filter { abs($0.durationMS - song.durationMS) <= AudioSourceTrackMatcher.maximumDurationDifferenceMS }
+            .filter { abs($0.durationMS - song.durationMS) <= durationCapMS }
             .min { abs($0.durationMS - song.durationMS) < abs($1.durationMS - song.durationMS) }?.payload
     }
 }

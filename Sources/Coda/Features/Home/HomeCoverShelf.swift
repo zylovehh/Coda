@@ -5,21 +5,22 @@ struct HomeCoverShelf<Item: Identifiable, Card: View>: View {
     let items: [Item]
     var loading = HorizontalPageLoading()
     var cardWidth: CGFloat = Theme.Layout.cardSize
+    /// Cards stacked in each column.
+    var rows = 2
     @ViewBuilder let card: (Item) -> Card
 
     var body: some View {
         HorizontalPagingScrollView(itemCount: items.count, resetKey: items.first?.id,
-                                   loading: loading) { visibleCount in
+                                   loading: loading, paginatesLocally: false) { visibleCount in
             LazyHStack(alignment: .top, spacing: Theme.Spacing.component) {
-                ForEach(0..<((visibleCount + 1) / 2), id: \.self) { column in
+                ForEach(0..<((visibleCount + rows - 1) / rows), id: \.self) { column in
                     VStack(alignment: .leading, spacing: Theme.Spacing.group) {
-                        card(items[column * 2])
-                        if column * 2 + 1 < visibleCount { card(items[column * 2 + 1]) }
+                        ForEach(column * rows..<min(column * rows + rows, visibleCount), id: \.self) { card(items[$0]) }
                     }
                 }
             }
         } placeholder: {
-            HorizontalCardLoadingColumn(rows: 2, width: cardWidth, cornerRadius: HomeLayout.coverCornerRadius)
+            HorizontalCardLoadingColumn(rows: rows, width: cardWidth, cornerRadius: HomeLayout.coverCornerRadius)
         }
         .compatScrollClipDisabled()
     }

@@ -124,11 +124,11 @@ struct OfflineQueueSelection {
 enum OfflineQueueSelector {
     /// The first upcoming song that is on this device: downloaded, or else
     /// held by the song cache.
-    static func firstAvailable(_ candidates: [PlaybackQueueCandidate], scope: String?, quality: String,
+    static func firstAvailable(_ candidates: [PlaybackQueueCandidate], quality: String,
                                store: OfflineStore, isCached: (Int) async -> Bool) async throws -> OfflineQueueSelection? {
         for (skipped, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
-            if let scope, let lease = try await store.acquire(accountScope: scope, trackID: candidate.track.id, preferredQuality: quality) {
+            if let lease = try await store.acquire(accountScope: DownloadManager.scope, trackID: candidate.track.id, preferredQuality: quality) {
                 if Task.isCancelled { try? await store.release(lease); throw CancellationError() }
                 return .init(candidate: candidate, lease: lease, skipped: skipped)
             }
@@ -169,8 +169,7 @@ enum OfflineContextResolver {
         }
         let liked = context.kind == .playlist && AccountStore.shared.likedSongsPlaylist?.id == context.id
             ? AccountStore.shared.likedTrackIDs : []
-        // The manager may still be switching accounts; then it has nothing to offer.
-        let local = downloads.accountScope == scope ? downloads.localTracks(for: context, likedTrackIDs: liked) : []
+        let local = downloads.localTracks(for: context, likedTrackIDs: liked)
         if offline {
             if !local.isEmpty { return (local, context.source) }
             throw URLError(.notConnectedToInternet)
@@ -262,7 +261,7 @@ enum PersonalFMRefill {
         case superseded
     }
 
-    static func load(fetch: () async throws -> [Track] = { try await NeteaseAPI.personalFM() },
+    static func load(fetch: () async throws -> [Track] = { try await MusicLibrary.personalFM() },
                      retryDelay: Duration = .seconds(1),
                      isCurrent: () -> Bool) async -> Result {
         for attempt in 0..<3 {

@@ -56,15 +56,14 @@ struct StorageUsageTests {
         let theirsURL = try #require(files.first { $0.url.lastPathComponent.hasPrefix(theirs.identity.id) && $0.url.path.contains("/audio/") }?.url)
         let reader = StorageUsageReader(roots: [support, images, bundle, support], imageDirectory: images, musicCacheDirectories: [musicCache],
                                         downloadDirectory: store.directory.appendingPathComponent("downloads"), volumeURL: support)
-        let usage = await reader.read(audioFiles: files, accountScope: "account-a")
+        let usage = await reader.read(audioFiles: files)
         #expect(usage[.imageCache] == (try size(image)))
         #expect(usage[.musicCache] == (try size(cached)))
         #expect(usage[.downloads] == (try size(mineURL) + size(theirsURL)))
-        #expect(usage.otherAccountDownloads == (try size(theirsURL)))
         #expect(!usage.partial)
         let simple = StorageUsageReader(roots: [support, bundle], imageDirectory: images, musicCacheDirectories: [musicCache],
                                         downloadDirectory: store.directory.appendingPathComponent("downloads"), volumeURL: support)
-        let withoutOverlap = await simple.read(audioFiles: files, accountScope: "account-a")
+        let withoutOverlap = await simple.read(audioFiles: files)
         #expect(usage.bytes == withoutOverlap.bytes)
     }
 
@@ -82,7 +81,7 @@ struct StorageUsageTests {
                                         volumeURL: support,
                                         appDataLocations: [.init(kind: .diagnostics, url: taps),
                                                            .init(kind: .account, url: support.appendingPathComponent("cookies.json"))])
-        let usage = await reader.read(audioFiles: [], accountScope: nil)
+        let usage = await reader.read(audioFiles: [])
         #expect(usage.appData[.diagnostics] ?? 0 >= 3_000)
         #expect(usage.appData[.account] ?? 0 >= 2_000)
         #expect(usage.appData[.other] ?? 0 > 0)

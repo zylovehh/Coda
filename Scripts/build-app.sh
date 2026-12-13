@@ -13,7 +13,7 @@ BUNDLE_ID="${CODA_BUILD_BUNDLE_ID:-$BUNDLE_ID}"
 # Version resolution: environment > version.env > defaults.
 ENV_MARKETING_VERSION="${MARKETING_VERSION:-}"
 ENV_BUILD_NUMBER="${BUILD_NUMBER:-}"
-MARKETING_VERSION="0.1.1"
+MARKETING_VERSION="0.1.6"
 BUILD_NUMBER="1"
 [ -f "$ROOT/version.env" ] && source "$ROOT/version.env"
 [ -n "$ENV_MARKETING_VERSION" ] && MARKETING_VERSION="$ENV_MARKETING_VERSION"
@@ -113,7 +113,7 @@ if [ -d "$ICON_SOURCE" ]; then
   # Share the collection and player glyphs with the iPad app.
   SHARED_ASSETS="$BUILD_DIR/SharedAssets.xcassets"
   mkdir -p "$SHARED_ASSETS"
-  for asset in CollectionStar FavoriteHeart FavoriteHeartFilled HeartPulse PlaylistAdd PlaylistClose PlaylistConfirm LyricsLanguages LyricsRomaji LyricsTimingEarlier LyricsTimingReset LyricsTimingLater; do
+  for asset in CollectionStar FavoriteHeart FavoriteHeartFilled HeartPulse PlaylistAddNetease PlaylistAddQQ PlaylistAddKugou PlaylistAddQishui PlaylistAddBodian PlaylistClose PlaylistConfirm LyricsLanguages LyricsRomaji LyricsTimingEarlier LyricsTimingReset LyricsTimingLater; do
     if [ -d "$ROOT/ios/CodaIOS/Assets.xcassets/$asset.imageset" ]; then
       cp -R "$ROOT/ios/CodaIOS/Assets.xcassets/$asset.imageset" "$SHARED_ASSETS/"
     fi
@@ -174,6 +174,23 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <dict>
         <key>NSAllowsArbitraryLoads</key><true/>
     </dict>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>wow.caicai.coda.plugin</string>
+            <key>UTTypeDescription</key><string>Coda Plugin</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.zip-archive</string>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>codaplugin</string></array>
+            </dict>
+        </dict>
+    </array>
     <key>CodaGitCommit</key><string>$GIT_COMMIT</string>
     <key>SUFeedURL</key><string>$SPARKLE_FEED_URL</string>
     <key>SUPublicEDKey</key><string>$SPARKLE_PUBLIC_ED_KEY</string>

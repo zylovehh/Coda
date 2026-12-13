@@ -17,6 +17,8 @@ struct LyricText: View {
     var rounded: Bool = false
     /// Per-character opacity for the karaoke wipe, when there is one.
     var alphas: [Double]?
+    /// Typeset plain lines with Core Text, matching the karaoke overlay's wrapping.
+    var coreTextLayout = false
 
     @EnvironmentObject private var settings: SettingsManager
 
@@ -75,6 +77,16 @@ struct LyricText: View {
             .geometryGroupIfAvailable()
             // The line is glyphs in a `Canvas`, which carries no text for
             // VoiceOver to read. Stand in the plain lyric.
+            .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
+        } else if coreTextLayout {
+            RubyText(
+                segments: [RubySegment(line.text)],
+                size: size,
+                weight: weight,
+                color: color,
+                alignment: alignment,
+                rounded: rounded
+            )
             .accessibilityRepresentation { Text(line.text.isEmpty ? "♪" : line.text) }
         } else {
             Text(line.text.isEmpty ? "♪" : line.text)

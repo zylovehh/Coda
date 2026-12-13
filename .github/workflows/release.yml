@@ -12,6 +12,11 @@ env:
   SPARKLE_VERSION: "2.9.5"
   SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
   CODA_SPARKLE_PUBLIC_ED_KEY: ${{ vars.CODA_SPARKLE_PUBLIC_ED_KEY }}
+  # Pinned toolchain: the runner's default Xcode moves with image updates. 0.1.5
+  # built with the then-default Xcode (macOS SDK 26.5) crashed on the explore
+  # page while the same commit built with Xcode 26.3 did not. Keep this in step
+  # with ci.yml and the local development Xcode.
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
   release:
@@ -19,7 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # full history: build number = commit count
+          fetch-depth: 0 # full history: build number = 100 + commit count
+
+      - name: Check pinned Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+          swift --version
 
       - name: Validate Coda release credentials
         env:
@@ -64,7 +75,9 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "BUILD_NUMBER=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+          # The public history restarted from a snapshot at 0.1.6; the offset
+          # keeps build numbers above every earlier release.
+          echo "BUILD_NUMBER=$((100 + $(git rev-list --count HEAD)))" >> "$GITHUB_ENV"
 
       - name: Extract release notes from CHANGELOG.md
         run: |

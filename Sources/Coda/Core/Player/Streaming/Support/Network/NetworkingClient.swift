@@ -1,4 +1,3 @@
-#if os(iOS) || CODA_STREAMING_TESTS
 //
 //  Created by Dimitrios Chatzieleftheriou on 26/05/2020.
 //  Copyright © 2020 Decimal. All rights reserved.
@@ -11,9 +10,11 @@ enum DataStreamError: Error {
     case sessionDeinit
 }
 
-public enum NetworkError: Error, Equatable {
+public enum NetworkError: LocalizedError, Equatable {
     case failure(Error)
     case serverError
+    /// The audio server answered, but with this HTTP status instead of audio.
+    case badStatus(Int)
     case missingData
     public static func == (lhs: NetworkError, rhs: NetworkError) -> Bool {
         switch (lhs, rhs) {
@@ -21,10 +22,21 @@ public enum NetworkError: Error, Equatable {
             return true
         case (.serverError, .serverError):
             return true
+        case let (.badStatus(left), .badStatus(right)):
+            return left == right
         case (.missingData, .missingData):
             return true
         default:
             return false
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case let .failure(error): return error.localizedDescription
+        case .serverError: return String(localized: "音频服务器拒绝了请求")
+        case let .badStatus(code): return String(localized: "音频服务器拒绝了请求（HTTP \(code)）")
+        case .missingData: return String(localized: "音频服务器没有返回数据")
         }
     }
 }
@@ -148,4 +160,3 @@ private func operationQueue(underlyingQueue: DispatchQueue) -> OperationQueue {
     delegateQueue.name = "com.decimal.session.delegate.queue"
     return delegateQueue
 }
-#endif

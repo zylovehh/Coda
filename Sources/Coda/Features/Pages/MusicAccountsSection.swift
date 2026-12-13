@@ -6,182 +6,274 @@ import SwiftUI
 @MainActor
 final class MusicAccountsPresentation: ObservableObject {
     @Published var addingProvider: MusicProvider?
-    @Published var errorMessage: String?
+    @Published var errorMessage: String? {
+        didSet { if let errorMessage { RunLog.error(.account, "账号操作失败：\(errorMessage)") } }
+    }
     @Published var pendingRemoval: MusicAccount?
+}
+
+/// Which settings section is being reordered (only the accounts now; custom
+/// sources sort themselves, enabled first).
+@MainActor
+final class SettingsReordering: ObservableObject {
+    enum Target { case accounts }
+    static let shared = SettingsReordering()
+    @Published var target: Target?
 }
 
 struct MusicAccountsSection: View {
     @ObservedObject private var manager = MusicAccountManager.shared
+    @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject var presentation: MusicAccountsPresentation
+    @ObservedObject private var reordering = SettingsReordering.shared
+    #if os(iOS)
+    /// The settings Form's edit mode: while active, List shows its native reorder grips.
+    @Environment(\.editMode) private var editMode
+    private var isReordering: Bool { editMode?.wrappedValue.isEditing == true && reordering.target == .accounts }
+    /// iOS reorders in place: holding a card lifts it (and shows its menu), dragging moves it.
+    /// Only while another section owns the edit mode are the cards held still.
+    private var canMoveCards: Bool { editMode?.wrappedValue.isEditing != true }
+    #else
+    private var isReordering: Bool { reordering.target == .accounts }
+    private var canMoveCards: Bool { isReordering }
+    #endif
+    @State private var dragging: String?
+    /// The card's index when the current drag began.
+    @State private var dragStart: Int?
+
+    /// One card plus the gap below it: how far a drag moves a card one place.
+    private static let rowStep: CGFloat = 70
 
     var body: some View {
-        Section("账号管理") {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(manager.accounts) { item in accountCard(item) }
-                    ForEach(guestProviders) { provider in guestCard(provider) }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+        cardsSection
+        // The actions get their own grouped block, so it has rounded corners on
+        // every side instead of starting flush under the last card.
+        if !isReordering || manager.isSwitching { actionsSection }
+    }
+
+    /// Cards fill the row's width so their edges line up with the action rows below.
+    private static var cardInsets: EdgeInsets {
+        #if os(iOS)
+        EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0)
+        #else
+        EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12)
+        #endif
+    }
+
+    private var cardsSection: some View {
+        Section {
+            // One row per card, so each card has its own menu and reorder grip.
+            ForEach(AccountCardEntry.all) { entry in
+                card(entry)
+                    .listRowInsets(Self.cardInsets)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .moveDisabled(!canMoveCards)
+                    .deleteDisabled(true)
+                    .disabled(manager.isSwitching)
             }
-            .listRowInsets(EdgeInsets())
-            .disabled(manager.isSwitching)
-            Menu {
-                ForEach(MusicProvider.allCases) { provider in
-                    Button(provider.name) {
-                        // Scanning adds the account to the list; the active platform stays as is.
-                        presentation.addingProvider = provider
-                    }
-                }
-            } label: {
-                actionLabel("添加账号", systemImage: "person.badge.plus")
+            #if os(iOS)
+            .onMove { offsets, destination in
+                var entries = AccountCardEntry.all
+                entries.move(fromOffsets: offsets, toOffset: destination)
+                aggregate.setOrder(Self.platformOrder(of: entries))
+                Task { await aggregate.adoptBase() }
             }
-            .modifier(AccountActionStyle(isMenu: true))
-            .disabled(manager.isSwitching)
-            Button {
-                do {
-                    Platform.copyToPasteboard(string: try manager.exportLoginData())
-                    ToastCenter.shared.show("登录数据已复制到剪贴板")
-                } catch { presentation.errorMessage = error.localizedDescription }
-            } label: {
-                actionLabel("导出登录数据到剪贴板", systemImage: "square.and.arrow.up")
+            #endif
+        } header: {
+            HStack {
+                Text("账号管理")
+                Spacer()
+                #if os(macOS)
+                Button(isReordering ? "完成" : "排序") { setReordering(!isReordering) }
+                    .font(Theme.Typography.caption.weight(.semibold))
+                    .textCase(nil)
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("musicAccountsReorder")
+                #endif
             }
-            .modifier(AccountActionStyle())
-            .disabled(manager.isSwitching)
-            Button {
-                do {
-                    let count = try manager.importLoginData(Platform.pasteboardString ?? "")
-                    ToastCenter.shared.show(count > 0 ? "已导入 \(count) 个账号，可在列表中切换" : "当前账号已登录，无需重复导入")
-                } catch { presentation.errorMessage = error.localizedDescription }
-            } label: {
-                actionLabel("从剪贴板导入登录数据", systemImage: "square.and.arrow.down")
-            }
-            .modifier(AccountActionStyle())
-            .disabled(manager.isSwitching)
-            if manager.isSwitching { ProgressView("正在切换账号…") }
+        } footer: {
+            if isReordering { Text("拖动调整平台顺序，同一平台的账号一起移动。") }
         }
         .task(id: "\(manager.currentID ?? "guest")|\(manager.accounts.map { "\($0.id):\($0.credentials.hashValue)" }.sorted().joined(separator: "|"))") {
             do { try manager.rememberCurrent() } catch { presentation.errorMessage = error.localizedDescription }
             await manager.refreshMemberships()
         }
     }
-    private func accountCard(_ item: MusicAccount) -> some View {
-        let isCurrent = manager.currentID == item.id
-        return VStack(spacing: 8) {
-            CachedAsyncImage(url: item.avatarURL.flatMap(URL.init(string:))) {
-                ZStack {
-                    Circle().fill(.quaternary.opacity(0.5))
-                    Text(String(item.nickname.prefix(1)))
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(.secondary)
+
+    private var actionsSection: some View {
+        Section {
+            if !isReordering {
+                Button {
+                    // Scanning adds the account to the list; the enabled ones stay as they are.
+                    // The sheet switches platforms itself; start on the first one not signed in yet.
+                    let signedIn = Set(manager.accounts.map(\.provider))
+                    presentation.addingProvider = aggregate.order.first { !signedIn.contains($0) } ?? aggregate.order.first ?? .netease
+                } label: {
+                    actionLabel("登录账号", systemImage: "person.badge.plus")
                 }
-            }
-            .frame(width: 72, height: 72)
-            .clipShape(Circle())
-            .overlay(Circle().strokeBorder(isCurrent ? Theme.accent : .clear, lineWidth: 2))
-            .overlay(alignment: .bottomTrailing) {
-                if isCurrent {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(.white, Theme.accent)
+                .modifier(AccountActionStyle())
+                .disabled(manager.isSwitching)
+                Button {
+                    do {
+                        Platform.copyToPasteboard(string: try manager.exportLoginData())
+                        ToastCenter.shared.show("登录数据已复制到剪贴板")
+                    } catch { presentation.errorMessage = error.localizedDescription }
+                } label: {
+                    actionLabel("导出登录数据到剪贴板", systemImage: "square.and.arrow.up")
                 }
+                .modifier(AccountActionStyle())
+                .disabled(manager.isSwitching)
+                Button {
+                    do {
+                        let count = try manager.importLoginData(Platform.pasteboardString ?? "")
+                        Task {
+                            if !AccountStore.shared.hasAuthCookie { await aggregate.adoptBase() }
+                            await aggregate.refresh(force: true)
+                        }
+                        ToastCenter.shared.show(count > 0 ? "已导入 \(count) 个账号，可在列表中启用" : "当前账号已登录，无需重复导入")
+                    } catch { presentation.errorMessage = error.localizedDescription }
+                } label: {
+                    actionLabel("从剪贴板导入登录数据", systemImage: "square.and.arrow.down")
+                }
+                .modifier(AccountActionStyle())
+                .disabled(manager.isSwitching)
             }
-            .padding(.top, 4)
-            Text(item.nickname).font(.subheadline.weight(.semibold)).lineLimit(1)
-            Text(item.provider.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Text(membershipTitle(item))
-                .font(.caption)
-                .foregroundStyle(item.membership?.membership.isMember == true ? Theme.accent : .secondary)
-                .lineLimit(1)
+            if manager.isSwitching { ProgressView("正在更新账号…") }
         }
-        .padding(.bottom, 4)
-        .padding(12)
-        .frame(width: 132)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.quaternary.opacity(isCurrent ? 0.9 : 0.5)))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(isCurrent ? Theme.accent.opacity(0.6) : .clear, lineWidth: 1))
-        .overlay(alignment: .topLeading) {
-            AccountValidityBadge(status: manager.validity(for: item)).padding(12)
-        }
-        .overlay(alignment: .topTrailing) {
-            Button(role: .destructive) { presentation.pendingRemoval = item } label: {
-                Image(systemName: "minus.circle.fill").font(.system(size: 18)).foregroundStyle(.secondary)
-            }
-            .buttonStyle(.borderless)
-            .padding(8)
-            .accessibilityLabel("移除\(item.nickname)")
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .onTapGesture {
-            guard !isCurrent else { return }
-            Task { await perform { try await manager.select(item) } }
-        }
-        .contextMenu {
-            if !isCurrent { Button("切换到此账号", systemImage: "arrow.left.arrow.right") { Task { await perform { try await manager.select(item) } } } }
-            Button("移除账号", systemImage: "minus.circle", role: .destructive) { presentation.pendingRemoval = item }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(isCurrent ? [.isSelected] : [.isButton])
-        .accessibilityHint(isCurrent ? "使用中" : "轻点切换到此账号")
-    }
-    /// Platforms without a saved account, plus the one currently browsed signed out.
-    private var guestProviders: [MusicProvider] {
-        let saved = Set(manager.accounts.map(\.provider))
-        return MusicProvider.allCases.filter { !saved.contains($0) || manager.isBrowsingAsGuest($0) }
     }
 
-    /// A blank card for a platform with no account: tapping browses it as a guest,
-    /// and its login button adds an account for that platform.
-    private func guestCard(_ provider: MusicProvider) -> some View {
-        let isCurrent = manager.isBrowsingAsGuest(provider)
-        return VStack(spacing: 8) {
-            ZStack {
-                Circle().strokeBorder(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-                Image(systemName: "person.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.tertiary)
-            }
-            .frame(width: 72, height: 72)
-            .overlay(Circle().strokeBorder(isCurrent ? Theme.accent : .clear, lineWidth: 2))
-            .overlay(alignment: .bottomTrailing) {
-                if isCurrent {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(.white, Theme.accent)
-                }
-            }
-            .padding(.top, 4)
-            Text(isCurrent ? "游客" : "未登录").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
-            Text(provider.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Button("登录") { presentation.addingProvider = provider }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.accent)
-                .buttonStyle(.borderless)
-                .lineLimit(1)
+    private func setReordering(_ on: Bool) {
+        withAnimation {
+            reordering.target = on ? .accounts : nil
+            #if os(iOS)
+            editMode?.wrappedValue = on ? .active : .inactive
+            #endif
         }
-        .padding(.bottom, 4)
-        .padding(12)
-        .frame(width: 132)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.quaternary.opacity(isCurrent ? 0.9 : 0.25)))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(isCurrent ? Theme.accent.opacity(0.6) : Color.secondary.opacity(0.2),
-                          style: StrokeStyle(lineWidth: 1, dash: isCurrent ? [] : [5, 4])))
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .onTapGesture {
-            guard !isCurrent else { return }
-            Task { await perform { try await manager.browseAsGuest(provider) } }
+        if !on { Task { await aggregate.adoptBase() } }
+    }
+
+    /// A platform's accounts move together: each platform takes the place of its first card.
+    static func platformOrder(of entries: [AccountCardEntry]) -> [MusicProvider] {
+        var order: [MusicProvider] = []
+        for provider in entries.map(\.provider) where !order.contains(provider) { order.append(provider) }
+        return order
+    }
+
+    @ViewBuilder
+    private func card(_ entry: AccountCardEntry) -> some View {
+        switch entry {
+        case .account(let item): accountCard(item, entry: entry)
+        case .guest(let provider): guestCard(provider, entry: entry)
         }
-        .contextMenu {
-            if !isCurrent {
-                Button("以游客身份浏览", systemImage: "arrow.left.arrow.right") {
-                    Task { await perform { try await manager.browseAsGuest(provider) } }
-                }
+    }
+
+    private func accountCard(_ item: MusicAccount, entry: AccountCardEntry) -> some View {
+        let isOn = aggregate.isUsing(item)
+        let identity = AccountCardIdentity(item)
+        return cardButton(identity, isOn: isOn, entry: entry) { toggle(item) }
+            .contextMenu(isReordering ? nil : ContextMenu {
+                Button(isOn ? "关闭账号" : "启用账号", systemImage: isOn ? "minus" : "checkmark") { toggle(item) }
+                moveButtons(item.provider)
+                Button("移除账号", systemImage: "minus.circle", role: .destructive) { presentation.pendingRemoval = item }
+            })
+            .accessibilityValue(isOn ? "已启用" : "已关闭")
+            .accessibilityHint(isReordering ? "使用操作调整顺序" : isOn ? "轻点关闭此账号" : "轻点启用此账号")
+            .accessibilityAction(named: "移除账号") { presentation.pendingRemoval = item }
+    }
+
+    /// A card for a platform with no account: tapping it switches guest browsing on or off.
+    private func guestCard(_ provider: MusicProvider, entry: AccountCardEntry) -> some View {
+        let isOn = aggregate.isUsingGuest(provider)
+        return cardButton(.guest(provider), isOn: isOn, entry: entry) { aggregate.toggleGuest(provider) }
+            .contextMenu(isReordering ? nil : ContextMenu {
+                Button(isOn ? "关闭平台" : "启用平台", systemImage: isOn ? "minus" : "checkmark") { aggregate.toggleGuest(provider) }
+                Button("登录\(provider.name)", systemImage: "person.badge.plus") { presentation.addingProvider = provider }
+                moveButtons(provider)
+            })
+            .accessibilityValue(isOn ? "已启用" : "已关闭")
+            .accessibilityHint(isReordering ? "使用操作调整顺序" : isOn ? "轻点关闭此平台" : "轻点以游客身份启用此平台")
+            .accessibilityAction(named: "登录\(provider.name)") { presentation.addingProvider = provider }
+    }
+
+    /// While reordering, a tap does nothing and a drag anywhere on the card moves it.
+    private func cardButton(_ identity: AccountCardIdentity, isOn: Bool, entry: AccountCardEntry,
+                            action: @escaping () -> Void) -> some View {
+        Button { if !isReordering { action() } } label: {
+            SwitcherCard(identity: identity, isOn: isOn, isReordering: showsOwnGrip)
+        }
+        .buttonStyle(SwitcherCardButtonStyle())
+        .opacity(dragging == entry.id ? 0.8 : 1)
+        .scaleEffect(dragging == entry.id ? 1.02 : 1)
+        .zIndex(dragging == entry.id ? 1 : 0)
+        #if os(macOS)
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { value in reorder(entry, by: value.translation.height) }
+                .onEnded { _ in
+                    dragging = nil
+                    dragStart = nil
+                },
+            including: isReordering ? .all : .subviews
+        )
+        #endif
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(identity.accessibilityText)
+        .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityAction(named: "上移") { move(entry.provider, by: -1) }
+        .accessibilityAction(named: "下移") { move(entry.provider, by: 1) }
+    }
+
+    @ViewBuilder
+    private func moveButtons(_ provider: MusicProvider) -> some View {
+        if let index = aggregate.order.firstIndex(of: provider) {
+            if index > 0 {
+                Button("上移", systemImage: "arrow.up") { move(provider, by: -1) }
             }
-            Button("登录\(provider.name)", systemImage: "person.badge.plus") { presentation.addingProvider = provider }
+            if index < aggregate.order.count - 1 {
+                Button("下移", systemImage: "arrow.down") { move(provider, by: 1) }
+            }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityAddTraits(isCurrent ? [.isSelected] : [.isButton])
-        .accessibilityLabel("\(provider.name)，未登录")
-        .accessibilityHint(isCurrent ? "正在以游客身份浏览" : "轻点以游客身份浏览")
+    }
+
+    private func move(_ provider: MusicProvider, by offset: Int) {
+        guard let index = aggregate.order.firstIndex(of: provider) else { return }
+        let target = min(max(index + offset, 0), aggregate.order.count - 1)
+        guard target != index else { return }
+        var order = aggregate.order
+        order.swapAt(index, target)
+        withAnimation(.easeInOut(duration: 0.2)) { aggregate.setOrder(order) }
+        if !isReordering { Task { await aggregate.adoptBase() } }
+    }
+
+    /// Moves the card one place per card height dragged, counted from where
+    /// the drag began; a platform's accounts move together.
+    private func reorder(_ entry: AccountCardEntry, by translation: CGFloat) {
+        var entries = AccountCardEntry.all
+        guard let current = entries.firstIndex(of: entry) else { return }
+        if dragging != entry.id || dragStart == nil {
+            dragging = entry.id
+            dragStart = current
+        }
+        guard let start = dragStart else { return }
+        let target = min(max(start + Int((translation / Self.rowStep).rounded()), 0), entries.count - 1)
+        guard target != current else { return }
+        let moved = entries.remove(at: current)
+        entries.insert(moved, at: target)
+        withAnimation(.easeInOut(duration: 0.15)) { aggregate.setOrder(Self.platformOrder(of: entries)) }
+    }
+
+    /// macOS has no List edit mode: the card shows its own grip and the whole card drags.
+    private var showsOwnGrip: Bool {
+        #if os(macOS)
+        isReordering
+        #else
+        false
+        #endif
+    }
+
+    private func toggle(_ item: MusicAccount) {
+        Task { await perform { try await aggregate.toggle(item) } }
     }
 
     /// The label spans the row so the whole row, not just its text, is tappable.
@@ -194,37 +286,16 @@ struct MusicAccountsSection: View {
     private func perform(_ action: () async throws -> Void) async {
         do { try await action() } catch { presentation.errorMessage = error.localizedDescription }
     }
-    private func membershipTitle(_ item: MusicAccount) -> String { manager.membershipTitle(for: item) }
 }
 
 /// Whether the saved login still works on its platform: green valid, red expired,
 /// gray while checking or when the platform cannot tell.
 struct AccountValidityBadge: View {
     let status: MusicAccountValidity
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // Breathes while the check runs; the timeline is paused otherwise.
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isPulsing)) { context in
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-                .opacity(opacity(at: context.date))
-        }
-        .frame(width: 8, height: 8)
-        .animation(.easeInOut(duration: 0.25), value: status)
-        .help(status.rawValue)
-        .accessibilityElement()
-        .accessibilityLabel("登录状态：\(status.rawValue)")
-    }
-
-    private var isPulsing: Bool { status == .checking && !reduceMotion }
-
-    private func opacity(at date: Date) -> Double {
-        guard status == .checking else { return 1 }
-        guard isPulsing else { return 0.5 }
-        let phase = (sin(date.timeIntervalSinceReferenceDate * .pi / 0.75) + 1) / 2
-        return 0.25 + 0.55 * phase
+        StatusDot(color: color, isChecking: status == .checking, help: status.rawValue,
+                  accessibilityLabel: "登录状态：\(status.rawValue)")
     }
 
     private var color: Color {
@@ -236,22 +307,46 @@ struct AccountValidityBadge: View {
     }
 }
 
-/// macOS Forms draw Buttons bordered and Menus as native pop-up buttons with
-/// their own icon metrics; render all account actions through one button style
-/// and one label layout so icons share a column and titles line up.
-private struct AccountActionStyle: ViewModifier {
-    var isMenu = false
+/// An 8 pt status dot that breathes while a check runs.
+struct StatusDot: View {
+    let color: Color
+    var isChecking = false
+    let help: String
+    let accessibilityLabel: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    var body: some View {
+        // The timeline is paused unless the dot is breathing.
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !isPulsing)) { context in
+            Circle()
+                .fill(color)
+                .frame(width: 8, height: 8)
+                .opacity(opacity(at: context.date))
+        }
+        .frame(width: 8, height: 8)
+        .animation(.easeInOut(duration: 0.25), value: color)
+        .animation(.easeInOut(duration: 0.25), value: isChecking)
+        .help(help)
+        .accessibilityElement()
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var isPulsing: Bool { isChecking && !reduceMotion }
+
+    private func opacity(at date: Date) -> Double {
+        guard isChecking else { return 1 }
+        guard isPulsing else { return 0.5 }
+        let phase = (sin(date.timeIntervalSinceReferenceDate * .pi / 0.75) + 1) / 2
+        return 0.25 + 0.55 * phase
+    }
+}
+
+/// macOS Forms draw Buttons bordered with their own icon metrics; render all account actions through one button style
+/// and one label layout so icons share a column and titles line up.
+struct AccountActionStyle: ViewModifier {
     func body(content: Content) -> some View {
         #if os(macOS)
-        Group {
-            if isMenu {
-                content.menuStyle(.button).menuIndicator(.hidden)
-            } else {
-                content
-            }
-        }
-        // Plain lets a Menu render its SwiftUI label instead of a native pop-up button.
+        content
         .buttonStyle(.plain)
         .labelStyle(AccountActionLabelStyle())
         .foregroundStyle(Theme.accent)
@@ -283,7 +378,7 @@ struct MusicAccountsPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .sheet(item: $presentation.addingProvider) { LoginSheet(addingProvider: $0) }
+            .loginSheet(adding: $presentation.addingProvider)
             .alert("账号操作失败", isPresented: Binding(get: { presentation.errorMessage != nil }, set: { if !$0 { presentation.errorMessage = nil } })) {
                 Button("好", role: .cancel) { presentation.errorMessage = nil }
             } message: { Text(presentation.errorMessage ?? "") }
@@ -301,13 +396,134 @@ struct MusicAccountsPresenter: ViewModifier {
     }
 }
 
-struct LoginSheet: View {
-    /// Set when adding an account from account management: scan for this platform without switching to it.
+extension View {
+    /// Signs in and switches to the new account.
+    func loginSheet(isPresented: Binding<Bool>) -> some View {
+        modifier(LoginSheetPresenter(request: Binding(
+            get: { isPresented.wrappedValue ? LoginRequest() : nil },
+            set: { if $0 == nil { isPresented.wrappedValue = false } })))
+    }
+
+    /// Adds an account to the list, starting on the bound platform.
+    func loginSheet(adding provider: Binding<MusicProvider?>) -> some View {
+        modifier(LoginSheetPresenter(request: Binding(
+            get: { provider.wrappedValue.map { LoginRequest(addingProvider: $0) } },
+            set: { if $0 == nil { provider.wrappedValue = nil } })))
+    }
+}
+
+private struct LoginRequest: Identifiable {
     var addingProvider: MusicProvider? = nil
-    @EnvironmentObject private var account: AccountStore
+    var id: String { addingProvider?.rawValue ?? "" }
+}
+
+/// Owns the sign-in on the presenting side. Coming back from another app, iOS
+/// tears the sheet's whole content down and builds it again, `LoginSheet` and
+/// its `@StateObject`s included, so nothing inside the sheet may hold it.
+private struct LoginSheetPresenter: ViewModifier {
+    @Binding var request: LoginRequest?
+    @StateObject private var session = PlatformLoginSession()
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $request, onDismiss: { session.end() }) {
+                LoginSheet(addingProvider: $0.addingProvider, session: session)
+            }
+            .onChange(of: session.isFinished) { if $0 { request = nil } }
+    }
+}
+
+/// One QR login for every platform: a switcher on top, the selected platform's code below.
+/// Presented with `loginSheet`, which keeps the sign-in itself.
+private struct LoginSheet: View {
+    /// Set when adding an account from account management: scan for this platform without switching to it.
+    let addingProvider: MusicProvider?
+    @ObservedObject var session: PlatformLoginSession
+    // Shared instances: the sheet is also presented outside the main window's environment.
+    @ObservedObject private var account = AccountStore.shared
+    @ObservedObject private var toasts = ToastCenter.shared
+    @Environment(\.dismiss) private var dismiss
+
+    private var addsAccount: Bool { addingProvider != nil }
+
     var body: some View {
-        let provider = addingProvider ?? account.provider
-        if provider == .netease { NeteaseLoginSheet(addsAccount: addingProvider != nil) }
-        else { PlatformLoginSheet(provider: provider, addsAccount: addingProvider != nil) }
+        VStack(spacing: Theme.Spacing.section) {
+            Text(addsAccount ? "添加音乐平台账号" : "登录音乐平台")
+                .font(Theme.Typography.sectionTitle)
+                .padding(.top, Theme.Spacing.section)
+            PlatformLoginPanel(initialProvider: addingProvider ?? account.provider, addsAccount: addsAccount, session: session)
+            Button("取消") { dismiss() }
+                .buttonStyle(.plain).font(Theme.Typography.caption).foregroundStyle(.secondary)
+                .padding(.bottom, Theme.Spacing.section).disabled(session.isSaving)
+        }
+        .frame(width: 340)
+        .interactiveDismissDisabled(session.isSaving)
+        .overlay(alignment: .top) {
+            if let toast = toasts.current { ToastView(toast: toast).padding(.top, Theme.Spacing.small) }
+        }
+    }
+}
+
+/// The platform switcher and the selected platform's QR, shared by the login sheet and onboarding.
+struct PlatformLoginPanel: View {
+    let initialProvider: MusicProvider
+    var addsAccount: Bool
+    /// Owned by whoever presents the sheet this panel is in, never by the sheet.
+    @ObservedObject var session: PlatformLoginSession
+
+    private var provider: MusicProvider { session.selection ?? initialProvider }
+
+    var body: some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: PlatformRegistry.didChange)) { _ in session.platformsChanged() }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if MusicProvider.allCases.isEmpty {
+            EmptyStateView(icon: "puzzlepiece.extension", title: "尚未安装平台插件",
+                           subtitle: "请先在「设置 → 插件」中安装音乐平台插件后再登录账号")
+                .padding(.vertical, Theme.Spacing.section)
+        } else {
+            VStack(spacing: Theme.Spacing.section) {
+                switcher
+                let login = session.login(for: provider)
+                PlatformLoginSheet(addsAccount: addsAccount, session: session, login: login)
+                    // A fresh page per sign-in, so each one starts its own code.
+                    .id(ObjectIdentifier(login))
+            }
+        }
+    }
+
+    private var switcher: some View {
+        HStack(spacing: 4) {
+            ForEach(MusicProvider.allCases) { item in
+                let selected = item == provider
+                Button {
+                    guard item != provider else { return }
+                    session.select(item)
+                } label: {
+                    VStack(spacing: 4) {
+                        PlatformMark(provider: item, size: 22)
+                        Text(Self.shortName(item)).font(.caption2.weight(selected ? .semibold : .regular)).lineLimit(1)
+                    }
+                    .foregroundStyle(selected ? Theme.accent : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(selected ? Theme.accent.opacity(0.12) : .clear))
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.name)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal)
+        .disabled(session.isSaving)
+    }
+
+    private static func shortName(_ provider: MusicProvider) -> String {
+        provider.descriptor.loginTabName ?? provider.shortName
     }
 }

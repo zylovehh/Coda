@@ -13,6 +13,10 @@
 </p>
 
 <p align="center">
+  <a href="https://t.me/+pn4N_e-CBCZiMTc9">加入 Telegram 交流群</a>
+</p>
+
+<p align="center">
   <img src="docs/assets/screenshots/mac/player.png" width="88%" alt="Mac 正在播放：同步歌词与流动背景">
 </p>
 
@@ -26,19 +30,15 @@
 
 ---
 
-## 所有曲库，一个入口。
+## 横过来，翻一翻封面。
 
-网易云音乐、QQ 音乐、酷狗音乐、汽水音乐，在同一个界面里搜索、收藏、播放，不必在四个 App 之间来回跳转。
-
-扫码或导入凭证即可登录。所有平台的账号并排陈列，在线状态与会员身份一目了然，轻点即可切换。登录数据可一键导出到剪贴板，换一台设备再导入，无需重新扫码。
+iPhone 横屏时，音乐库、歌单与专辑变成带倒影的封面流，滑过每张封面都有轻微的触感反馈。
 
 <p align="center">
-  <img src="docs/assets/screenshots/ios/home.png" width="23%" alt="网易云音乐首页">
-  <img src="docs/assets/screenshots/ios/home-qq.png" width="23%" alt="QQ 音乐首页">
-  <img src="docs/assets/screenshots/ios/home-kugou.png" width="23%" alt="酷狗音乐首页">
-  <img src="docs/assets/screenshots/ios/home-qishui.png" width="23%" alt="汽水音乐首页">
+  <img src="docs/assets/screenshots/ios/coverflow-library.png" width="48%" alt="封面流：音乐库">
+  <img src="docs/assets/screenshots/ios/coverflow-songs.png" width="48%" alt="封面流：歌单中的歌曲">
 </p>
-<p align="center"><sub>网易云音乐 · QQ 音乐 · 酷狗音乐 · 汽水音乐</sub></p>
+<p align="center"><sub>Cover Flow</sub></p>
 
 ## 每张封面，都是一种颜色。
 
@@ -66,7 +66,7 @@
 
 ## 歌词，随音乐一起流动。
 
-逐行同步，也可逐字同步。翻译就在原文下方，日语歌曲附带罗马音与假名注音。歌词来源在多个平台间自动优选，只留下正文，不再被作词、作曲、版权声明打断。
+逐行同步，也可逐字同步，支持人工校对的 AMLL TTML 歌词。翻译就在原文下方，日语歌曲附带罗马音与假名注音。歌词来源在多个平台间自动优选，只留下正文，不再被作词、作曲、版权声明打断。
 
 <p align="center">
   <img src="docs/assets/screenshots/ios/lyrics-6.png" width="23%" alt="逐字歌词：我想念">
@@ -75,18 +75,6 @@
   <img src="docs/assets/screenshots/ios/comments.png" width="23%" alt="歌曲评论">
 </p>
 <p align="center"><sub>歌词 · 评论</sub></p>
-
-## 发现，从每天开始。
-
-每日推荐、私人雷达、精选歌单、排行榜。单曲、歌手、专辑、歌单，一次搜索全部呈现。
-
-<p align="center">
-  <img src="docs/assets/screenshots/ios/featured.png" width="23%" alt="精选：歌单与排行榜">
-  <img src="docs/assets/screenshots/ios/search.png" width="23%" alt="搜索：歌手的单曲">
-  <img src="docs/assets/screenshots/ios/artist-3.png" width="23%" alt="歌手页：王菲">
-  <img src="docs/assets/screenshots/ios/artist-5.png" width="23%" alt="歌手页：赵雷">
-</p>
-<p align="center"><sub>精选 · 搜索 · 歌手</sub></p>
 
 ## 专辑与歌单，各有各的样子。
 
@@ -120,7 +108,7 @@
   <img src="docs/assets/screenshots/ios/lyrics.png" width="18%" alt="正在播放：歌词">
   <img src="docs/assets/screenshots/ios/landscape-player.png" width="64%" alt="横屏正在播放与同步歌词">
 </p>
-<p align="center"><sub>iOS 16 正在播放</sub></p>
+<p align="center"><sub>iOS 26 正在播放</sub></p>
 
 ### iPad
 
@@ -138,7 +126,11 @@
   <img src="docs/assets/screenshots/ipad/playlist.png" width="48%" alt="歌单页双列歌曲">
   <img src="docs/assets/screenshots/ipad/artist.png" width="48%" alt="歌手页与热门单曲">
 </p>
-<p align="center"><sub>iPadOS 26 · 推荐 · 探索 · 正在播放 · 评论 · 歌单 · 歌手</sub></p>
+<p align="center">
+  <img src="docs/assets/screenshots/ipad/search.png" width="48%" alt="聚合搜索">
+  <img src="docs/assets/screenshots/ipad/library.png" width="48%" alt="音乐库">
+</p>
+<p align="center"><sub>iPadOS 26 · 推荐 · 探索 · 正在播放 · 评论 · 歌单 · 歌手 · 搜索 · 音乐库</sub></p>
 
 ### Mac
 
@@ -158,55 +150,59 @@
 </p>
 <p align="center"><sub>macOS · 推荐 · 探索 · 正在播放 · 评论 · 专辑 · 歌手</sub></p>
 
----
+## 还有更多内容等你探索
 
-## 灰色歌曲，也能播放。
-
-无版权或已下架的歌曲不再是一行灰字。Coda 会在其他已启用的音源中自动匹配同一首歌，找到后直接播放，歌单与播放顺序保持不变。汽水音乐只给出试听片段时同样自动换源；内置洛雪音源，以 Swift 原生实现，无需 JS 运行时。
-
-## 还有更多
-
-- **Automix**：歌曲之间平滑过渡。
-- **音频频谱**：跟着节拍跳动。
-- **CarPlay**：上车继续听。
+- **AutoMix**：在设备上分析节拍与小节，让前后两首歌自然衔接；也可改为固定交叉淡化。
+- **听歌报告**：按周、月、年或全部时间统计时长、常听歌曲与歌手，可生成分享卡片。
+- **离线与缓存**：下载歌曲离线播放，边播边缓存；没有插件也能播放已下载的歌曲。
+- **收藏与评论**：一首歌可收藏到任一平台的歌单，评论栏可切换平台查看。
+- **iCloud 同步**：账号、插件与偏好设置在多台设备间保持一致。
 
 ## 下载
 
 前往 [Releases](https://github.com/Wow-CaiCai/Coda/releases) 获取最新版本，更新内容见 [CHANGELOG](CHANGELOG.md)。
 
-- **Mac**：使用 ad-hoc 签名，未经公证，首次打开需在「系统设置 › 隐私与安全性」中允许。应用内置自动更新。
+- **Mac**：使用 ad-hoc 签名，未经公证，首次打开需在「系统设置 › 隐私与安全性」中允许。支持 Apple 芯片与 Intel，应用内置自动更新。
 - **iPhone / iPad**：提供未签名 IPA，可通过 AltStore 或 SideStore 安装，并添加源以接收更新。
+- 安装后请先在「设置 › 插件」添加插件，才能搜索和播放在线内容。
+
+## 交流
+
+欢迎加入 [Coda Telegram 交流群](https://t.me/+pn4N_e-CBCZiMTc9)，交流使用心得、反馈问题与建议。
 
 ## 站在开源的肩膀上
 
-以下开源仓库让 Coda 成为可能：
+以下开源仓库让 Coda 成为可能；方式为「参考」的仓库仅作为协议、思路或视觉参考，未复制源码。版本、许可证与改动说明见[第三方参考索引](ThirdPartyNotices/README.md)。
 
 
-| 仓库                                                                                                                                                                                            | 在 Coda 中的作用             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| [missuo/kumone](https://github.com/missuo/kumone)                                                                                                                                               | 上游项目                     |
-| [youshen2/MeloX](https://github.com/youshen2/MeloX)                                                                                                                                             | 逐字歌词解析、同步与滚动动效 |
-| [dimitris-c/AudioStreaming](https://github.com/dimitris-c/AudioStreaming)                                                                                                                       | iOS 流式播放                 |
-| [XIaodou0416/Beans-Music](https://github.com/XIaodou0416/Beans-Music)                                                                                                                           | QQ 音乐、酷狗音乐接口与登录  |
-| [WXRIW/Lyricify-Lyrics-Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper)                                                                                                                 | 多平台歌词获取与 KRC 解码    |
-| [guowenye/qishui-api](https://github.com/guowenye/qishui-api) · [sodahub-org/libresoda](https://github.com/sodahub-org/libresoda) · [sodahub-org/sodam](https://github.com/sodahub-org/sodam) | 汽水音乐接口、播放与音频解密 |
-| [yakult-green-tea/qq-music-api](https://github.com/yakult-green-tea/qq-music-api) · [jixunmoe/qmweb-sign](https://github.com/jixunmoe/qmweb-sign)                                              | QQ 音乐收藏操作与请求签名    |
-| [NeteaseCloudMusicApiEnhanced/api-enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)                                                                                       | 网易云音乐听歌记录上报       |
-| [lucide-icons/lucide](https://github.com/lucide-icons/lucide)                                                                                                                                   | 一些界面图标                 |
-| [sparkle-project/Sparkle](https://github.com/sparkle-project/Sparkle)                                                                                                                           | macOS 自动更新               |
-
-以下仓库作为接口协议或视觉参考，未复制源码：
-
-
-| 仓库                                                                                                                                                                                                                                                        | 参考内容                                |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi) · [moli-lihuashi/Mineradio-Vision](https://github.com/moli-lihuashi/Mineradio-Vision) · [1970905901/kgka_Music_hl](https://github.com/1970905901/kgka_Music_hl)                           | 酷狗歌单、云盘、听歌历史与会员接口      |
-| [jsososo/QQMusicApi](https://github.com/jsososo/QQMusicApi) · [Yyyangshenghao/simple-music](https://github.com/Yyyangshenghao/simple-music) · [GitHub-ZC/wp_MusicApi](https://github.com/GitHub-ZC/wp_MusicApi)                                           | QQ 音乐歌单、歌手、专辑、搜索与播放接口 |
-| [MeoProject/lx-music-api-server](https://github.com/MeoProject/lx-music-api-server) · [chongya369/qqmusic-api-py](https://github.com/chongya369/qqmusic-api-py)                                                                                            | QQ 音乐会员身份                         |
-| [XxHuberrr/Mineradio-paused](https://github.com/XxHuberrr/Mineradio-paused) · [zihe114514/qishui-reverse-report](https://github.com/zihe114514/qishui-reverse-report) · [Px-asen/Twilight-Echo-plugins](https://github.com/Px-asen/Twilight-Echo-plugins) | 汽水音乐登录与二次验证流程              |
-| [guohuiyuan/music-lib](https://github.com/guohuiyuan/music-lib)                                                                                                                                                                                             | libresoda 的原始实现                    |
-| [jayfunc/BetterLyrics](https://github.com/jayfunc/BetterLyrics)                                                                                                                                                                                             | 流光背景与歌词高亮的视觉参考            |
-| [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg)                                                                                                                                                                                                           | MP4 重排思路                            |
-| [pdone/lx-music-source](https://github.com/pdone/lx-music-source)                                                                                                                                                                                           | 洛雪音源解析接口                        |
+| 仓库                                                                                                                                 | 在 Coda 中的作用                                 | 方式 |
+| -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ------ |
+| [missuo/kumone](https://github.com/missuo/kumone)                                                                                    | 上游项目                                         | 使用 |
+| [youshen2/MeloX](https://github.com/youshen2/MeloX)                                                                                  | 播放引擎、AutoMix、逐字歌词与滚动动效            | 使用 |
+| [mjhydri/BeatNet](https://github.com/mjhydri/BeatNet)                                                                                | AutoMix 节拍分析模型（CC BY 4.0，经 MeloX 转换） | 使用 |
+| [dimitris-c/AudioStreaming](https://github.com/dimitris-c/AudioStreaming)                                                            | 流式播放                                         | 使用 |
+| [amll-dev/amll-ttml-db](https://github.com/amll-dev/amll-ttml-db)                                                                    | TTML 逐字歌词（运行时下载）                      | 使用 |
+| [WXRIW/Lyricify-Lyrics-Helper](https://github.com/WXRIW/Lyricify-Lyrics-Helper)                                                      | 歌词获取与 KRC 解码                              | 使用 |
+| [sodahub-org/libresoda](https://github.com/sodahub-org/libresoda) · [guohuiyuan/music-lib](https://github.com/guohuiyuan/music-lib) | 加密音频解密                                     | 使用 |
+| [Mintcolour/bodian-music-api](https://github.com/Mintcolour/bodian-music-api)                                                        | `lrcx` 逐字歌词解码                              | 使用 |
+| [XIaodou0416/Beans-Music](https://github.com/XIaodou0416/Beans-Music)                                                                | 平台数据模型与错误类型                           | 使用 |
+| [sodahub-org/sodam](https://github.com/sodahub-org/sodam)                                                                            | 听歌模式图标                                     | 使用 |
+| [lucide-icons/lucide](https://github.com/lucide-icons/lucide)                                                                        | 一些界面图标                                     | 使用 |
+| [sparkle-project/Sparkle](https://github.com/sparkle-project/Sparkle)                                                                | macOS 自动更新                                   | 使用 |
+| [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)                                                            | 插件能力接口与数据形状                           | 参考 |
+| [lyswhut/lx-music-mobile](https://github.com/lyswhut/lx-music-mobile)                                                                | 自定义音源脚本协议                               | 参考 |
+| [jiajia2222/Moumusic](https://github.com/jiajia2222/Moumusic)                                                                        | 自定义音源导入与 JavaScriptCore 承载             | 参考 |
+| [jayfunc/BetterLyrics](https://github.com/jayfunc/BetterLyrics)                                                                      | 流光背景与歌词高亮的视觉参考                     | 参考 |
+| [FFmpeg/FFmpeg](https://github.com/FFmpeg/FFmpeg)                                                                                    | MP4 重排思路                                     | 参考 |
 
 Coda 以 [AGPL-3.0-or-later](LICENSE) 发布；部分改编文件保留原许可证，并在文件头以 `SPDX-License-Identifier` 标明。
+
+## 支持 Coda
+
+Coda 开源免费。如果它对你有帮助，欢迎自愿捐赠，支持后续开发。
+
+<p align="center">
+  <img src="site/assets/donate-wechat.png" width="30%" alt="Coda 微信支付收款码">
+  <img src="site/assets/donate-alipay.png" width="30%" alt="Coda 支付宝收款码">
+</p>
+<p align="center"><sub>微信扫一扫 · 支付宝扫一扫</sub></p>

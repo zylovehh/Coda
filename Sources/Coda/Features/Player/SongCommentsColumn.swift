@@ -6,10 +6,36 @@ struct SongCommentsColumn: View {
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openLogin) private var openLogin
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
+    @ObservedObject private var sources = SongCommentSources.shared
+    @ObservedObject private var aggregate = AggregateMode.shared
+    @ObservedObject private var accounts = MusicAccountManager.shared
     @FocusState private var isComposing: Bool
     @State private var deleting: SongComment?
-    @State private var keyboardFrame = CGRect.null
-    @State private var keyboardWindow = CGRect.zero
+    @State private var lastProvider: MusicProvider?
+
+    private var isProviderLoggedIn: Bool {
+        if model.provider == account.provider {
+            if model.provider.descriptor.sessionFingerprint != nil {
+                return account.authenticatedAccountID != nil
+            }
+            return account.isLoggedIn
+        }
+        return aggregate.userID(of: model.provider) != nil
+    }
+
+    private var providerAccountID: Int? {
+        if model.provider == account.provider {
+            if model.provider.descriptor.sessionFingerprint != nil {
+                return account.authenticatedAccountID
+            }
+            return account.isLoggedIn ? Int(account.displayUserID) : nil
+        }
+        return aggregate.userID(of: model.provider).flatMap(Int.init)
+    }
+
+    private var authTaskKey: String {
+        "\(model.provider.rawValue)|\(isProviderLoggedIn)|\(providerAccountID.map(String.init) ?? "")"
+    }
 
     init(track: Track, model: SongCommentsStore) {
         self.track = track
@@ -17,22 +43,18 @@ struct SongCommentsColumn: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            column
-                .padding(.bottom, SongCommentsKeyboardLayout.bottomInset(
-                    column: geometry.frame(in: .global), keyboard: keyboardFrame, window: keyboardWindow
-                ))
-        }
-        #if os(iOS)
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) {
-            updateKeyboard($0)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) {
-            updateKeyboard($0, hiding: true)
-        }
-        #endif
-        .task(id: account.authenticatedAccountID) {
-            await model.open(accountID: account.authenticatedAccountID)
+        column
+        .modifier(PlayerPanelKeyboardInset())
+        .task(id: authTaskKey) {
+            if lastProvider == nil {
+                lastProvider = model.provider
+                await model.open(accountID: providerAccountID)
+            } else if lastProvider != model.provider {
+                lastProvider = model.provider
+                model.syncAccountContext(providerAccountID)
+            } else {
+                await model.open(accountID: providerAccountID)
+            }
         }
         .alert("评论操作失败", isPresented: Binding(
             get: { model.actionError != nil },
@@ -72,12 +94,13 @@ struct SongCommentsColumn: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 164)
-                .disabled(model.isSubmitting)
+                .disabled(model.isSubmitting || model.isUnavailable)
             }
+            if model.providers.count > 1 { platformBar }
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if account.provider == .netease { composer }
+            if model.acceptsChanges { composer }
         }
         .foregroundStyle(.white)
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.contentInset)
@@ -85,23 +108,34 @@ struct SongCommentsColumn: View {
         .padding(.bottom, flushPanelEdges ? 0 : Theme.Spacing.small)
     }
 
-    #if os(iOS)
-    private func updateKeyboard(_ notification: Notification, hiding: Bool = false) {
-        guard let window = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .filter({ $0.activationState == .foregroundActive })
-            .flatMap(\.windows).first(where: \.isKeyWindow) else { return }
-        let info = notification.userInfo ?? [:]
-        let screenFrame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect ?? .null
-        let duration = info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-        withAnimation(.easeOut(duration: duration)) {
-            keyboardWindow = window.bounds
-            keyboardFrame = hiding || screenFrame.isNull
-                ? .null : window.convert(screenFrame, from: window.screen.coordinateSpace)
+    /// One button per platform. A platform keeps its place from song to song;
+    /// one known to lack the song stays visible but cannot be chosen.
+    private var platformBar: some View {
+        HStack(spacing: Theme.Spacing.small) {
+            ForEach(model.providers) { provider in
+                let selected = provider == model.provider
+                let missing = !selected && sources.isMissing(track, on: provider)
+                Button {
+                    Task { await model.select(platform: provider) }
+                } label: {
+                    PlatformMark(provider: provider, size: 18)
+                        .foregroundStyle(.white.opacity(selected ? 1 : missing ? 0.2 : 0.5))
+                        .frame(width: 36, height: 36)
+                        .background(.white.opacity(selected ? 0.18 : 0), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(missing || model.isSubmitting)
+                .help(provider.name)
+                .accessibilityLabel(provider.name)
+                .accessibilityValue(selected ? String(localized: "已选中") : missing ? String(localized: "暂无此歌曲") : "")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("评论平台")
+        .accessibilityIdentifier("commentPlatformBar")
     }
-
-    #endif
 
     private var content: some View {
         // Keep this ScrollView mounted throughout loading and refreshing. Its
@@ -115,10 +149,12 @@ struct SongCommentsColumn: View {
                     } else if let error = model.errorMessage {
                         VStack(spacing: Theme.Spacing.component) {
                             Text(error).foregroundStyle(.white.opacity(0.65))
-                            Button("重新加载") { Task { await model.reload() } }
-                                .buttonStyle(.bordered)
-                            if account.authenticatedAccountID == nil {
-                                Button("登录网易云音乐", action: openLogin)
+                            if !model.isUnavailable {
+                                Button("重新加载") { Task { await model.reload() } }
+                                    .buttonStyle(.bordered)
+                            }
+                            if model.provider.descriptor.commentsNeedLogin, !isProviderLoggedIn {
+                                Button("登录\(model.provider.name)", action: openLogin.callAsFunction)
                             }
                         }
                         .multilineTextAlignment(.center)
@@ -196,7 +232,7 @@ struct SongCommentsColumn: View {
                     .buttonStyle(.plain)
                     .disabled(model.busyCommentIDs.contains(comment.id))
                     .accessibilityLabel(comment.liked ? "取消点赞" : "点赞评论")
-                    .disabled(account.provider != .netease)
+                    .disabled(!model.acceptsChanges)
                 }
                 Text(comment.content)
                     .font(Theme.Typography.body)
@@ -217,7 +253,7 @@ struct SongCommentsColumn: View {
                     model.replyingTo = comment
                     isComposing = true
                 }
-                .disabled(account.provider != .netease)
+                .disabled(!model.acceptsChanges)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.5))
                 .buttonStyle(.plain)
@@ -229,8 +265,8 @@ struct SongCommentsColumn: View {
                 model.replyingTo = comment
                 isComposing = true
             }
-            .disabled(account.provider != .netease)
-            if account.authenticatedAccountID == comment.user.userId {
+            .disabled(!model.acceptsChanges)
+            if model.acceptsChanges, let uid = providerAccountID, uid == comment.user.userId {
                 Button("删除评论", role: .destructive) { deleting = comment }
             }
         }
@@ -238,8 +274,8 @@ struct SongCommentsColumn: View {
 
     @ViewBuilder
     private var composer: some View {
-        if account.authenticatedAccountID == nil {
-            Button(action: openLogin) {
+        if !isProviderLoggedIn {
+            Button(action: openLogin.callAsFunction) {
                 Text("登录后参与评论")
                     .font(Theme.Typography.body.weight(.medium))
                     .frame(maxWidth: .infinity, minHeight: 48)
@@ -259,6 +295,7 @@ struct SongCommentsColumn: View {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.white.opacity(0.6))
                                 .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("取消回复")
                     }
@@ -285,6 +322,7 @@ struct SongCommentsColumn: View {
                         }
                         .frame(width: 42, height: 42)
                         .background(.white.opacity(0.15), in: Circle())
+                        .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .disabled(model.isSubmitting || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -295,13 +333,69 @@ struct SongCommentsColumn: View {
     }
 
     private func requiresLogin() -> Bool {
-        guard account.authenticatedAccountID != nil else {
+        guard isProviderLoggedIn else {
             openLogin()
             return true
         }
         return false
     }
 }
+
+/// The player ignores the system keyboard inset, so panels with text fields
+/// shorten themselves while the keyboard is over them.
+struct PlayerPanelKeyboardInset: ViewModifier {
+    var enabled = true
+    #if os(iOS)
+    @State private var keyboardFrame = CGRect.null
+    @State private var keyboardWindow = CGRect.zero
+    #endif
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if enabled {
+            GeometryReader { geometry in
+                content
+                    .padding(.bottom, SongCommentsKeyboardLayout.bottomInset(
+                        column: geometry.frame(in: .global), keyboard: keyboardFrame, window: keyboardWindow
+                    ))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) {
+                update($0)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) {
+                update($0, hiding: true)
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+
+    #if os(iOS)
+    private func update(_ notification: Notification, hiding: Bool = false) {
+        let info = notification.userInfo ?? [:]
+        let duration = info[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+        let screenFrame = info[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect ?? .null
+        // Hiding needs no window: the app may be leaving the foreground.
+        guard !hiding, !screenFrame.isNull else {
+            withAnimation(.easeOut(duration: duration)) { keyboardFrame = .null }
+            return
+        }
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .filter({ $0.activationState == .foregroundActive })
+            .flatMap(\.windows).first(where: \.isKeyWindow) else { return }
+        withAnimation(.easeOut(duration: duration)) {
+            keyboardWindow = window.bounds
+            keyboardFrame = window.convert(screenFrame, from: window.screen.coordinateSpace)
+        }
+    }
+    #endif
+}
+
 /// Frames are in the hosting window's coordinates, including in Split View.
 /// Floating keyboards should not resize an entire column.
 enum SongCommentsKeyboardLayout {

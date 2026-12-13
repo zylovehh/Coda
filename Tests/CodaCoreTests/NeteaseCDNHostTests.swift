@@ -131,12 +131,12 @@ struct NeteaseCDNHostTests {
                 try body.write(to: temporary)
                 return (temporary, HTTPURLResponse(url: twin, statusCode: 200, httpVersion: nil,
                                                   headerFields: ["Content-Type": "audio/mpeg"])!)
-            }, completion: { _, _ in })
+            }, completion: { _ in })
         defer { prefetcher.cancel() }
         let tracks = try [1, 2, 3].map { id in
             try JSONDecoder().decode(Track.self, from: Data("{\"id\":\(id),\"name\":\"Song\",\"dt\":3000}".utf8))
         }
-        prefetcher.update(.init(scope: nil, currentTrackID: 1, tracks: tracks, quality: "exhigh",
+        prefetcher.update(.init(currentTrackID: 1, tracks: tracks, quality: "exhigh",
                                 pendingDownloadTrackIDs: []))
         for _ in 0..<600 {
             if prefetcher.completedTrackIDs == [2, 3] { break }

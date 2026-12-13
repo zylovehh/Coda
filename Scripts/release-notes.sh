@@ -32,9 +32,9 @@ printf '%s\n' "$SECTION" | awk '
   function closelist() { if (inlist) { print "</ul>"; inlist = 0 } }
   function escape(s) { gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); return s }
   # Escape first, then render the inline markdown Sparkle would otherwise show
-  # literally: **bold**, `code`. (Sparkle renders the description as HTML, not
+  # literally: **bold**, `code`, [text](https://…). (Sparkle renders the description as HTML, not
   # markdown, so raw ** / ` markers leak into the update dialog.)
-  function inline(s,   before, mid, after) {
+  function inline(s,   before, mid, after, split_at) {
     s = escape(s)
     while (match(s, /\*\*[^*]+\*\*/)) {
       before = substr(s, 1, RSTART - 1)
@@ -47,6 +47,13 @@ printf '%s\n' "$SECTION" | awk '
       mid    = substr(s, RSTART + 1, RLENGTH - 2)
       after  = substr(s, RSTART + RLENGTH)
       s = before "<code>" mid "</code>" after
+    }
+    while (match(s, /\[[^]]+\]\(https:[^) ]+\)/)) {
+      before = substr(s, 1, RSTART - 1)
+      mid    = substr(s, RSTART + 1, RLENGTH - 2)
+      after  = substr(s, RSTART + RLENGTH)
+      split_at = index(mid, "](")
+      s = before "<a href=\"" substr(mid, split_at + 2) "\">" substr(mid, 1, split_at - 1) "</a>" after
     }
     return s
   }

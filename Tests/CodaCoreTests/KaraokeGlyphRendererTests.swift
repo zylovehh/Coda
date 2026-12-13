@@ -50,4 +50,47 @@ import Testing
             #expect(CGImageDestinationFinalize(destination))
         }
     }
+
+    @Test func repaintingOnlyTheDirtyAreaMatchesAFullRedraw() throws {
+        let text = "夜空を見上げて long いつまでも歌おう"
+        let words = text.enumerated().map { LyricWord(text: String($1), start: 10 + Double($0) * 0.2, duration: $0 == 5 ? 1.2 : 0.2) }
+        let line = LyricLine(id: 0, time: 10, text: text, words: words)
+        let style = RubyAttributedString.Style(size: 34, weight: .bold, color: .white,
+            rubyColor: .white, rubyScale: 0.5, alignment: .left, rounded: false)
+        let bounds = CGRect(x: 0, y: 0, width: 360, height: 180)
+        func makeContext() throws -> CGContext {
+            try #require(CGContext(data: nil, width: 360, height: 180, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        }
+        func makeRenderer() -> KaraokeGlyphRenderer {
+            var renderer = KaraokeGlyphRenderer()
+            renderer.update(line: line, words: words, segments: [RubySegment(text)], style: style)
+            return renderer
+        }
+        var partial = makeRenderer(), full = makeRenderer()
+        let accumulated = try makeContext()
+        let text8 = bounds.insetBy(dx: 8, dy: 8)
+        partial.draw(in: text8, context: accumulated, at: 9)
+        _ = partial.invalidatedRect(at: 9)
+        #expect(partial.invalidatedRect(at: 9.5) == nil)
+        var time = 9.0, smallest = CGFloat.infinity
+        while time < 18 {
+            time += 1.0 / 60
+            if let dirty = partial.invalidatedRect(at: time) {
+                smallest = min(smallest, dirty.width * dirty.height)
+                accumulated.saveGState()
+                accumulated.clip(to: dirty)
+                accumulated.clear(dirty)
+                partial.draw(in: text8, context: accumulated, at: time)
+                accumulated.restoreGState()
+            }
+        }
+        #expect(smallest < bounds.width * bounds.height / 4)
+        let expected = try makeContext()
+        full.draw(in: text8, context: expected, at: time)
+        let a = try #require(accumulated.makeImage()?.dataProvider?.data) as Data
+        let b = try #require(expected.makeImage()?.dataProvider?.data) as Data
+        #expect(zip(a, b).map { abs(Int($0) - Int($1)) }.max() ?? 0 <= 8)
+        #expect(partial.invalidatedRect(at: 30) == nil)
+    }
 }

@@ -215,4 +215,22 @@ import Testing
         cursor.synchronize(lyrics: replacement, at: 0, playing: false)
         #expect(cursor.activeIndex == nil)
     }
+
+    @MainActor @Test func renderBlockJitterNeverRunsTheLyricClockBackwards() {
+        let lyrics = ParsedLyrics(lines: [LyricLine(id: 0, time: 0, text: "一"), LyricLine(id: 1, time: 1, text: "二")])
+        let cursor = LyricsCursor()
+        let start = Date()
+        var focus: [Int] = []
+        for step in 0...90 {
+            let elapsed = Double(step) * 0.033
+            // Engine positions only advance in whole 4096-frame blocks.
+            let sample = floor(elapsed / 0.0929) * 0.0929
+            cursor.synchronize(lyrics: lyrics, at: sample, playing: true, sampledAt: start.addingTimeInterval(elapsed))
+            if let index = cursor.activeIndex, focus.last != index { focus.append(index) }
+        }
+        #expect(focus == [0, 1])
+        // A real seek still applies at once.
+        cursor.synchronize(lyrics: lyrics, at: 0.2, playing: true, sampledAt: start.addingTimeInterval(3))
+        #expect(cursor.activeIndex == 0)
+    }
 }

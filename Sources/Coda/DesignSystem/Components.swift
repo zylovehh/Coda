@@ -129,8 +129,9 @@ struct SectionHeader: View {
                             .offset(x: isHovering ? 2 : 0)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.headerPress)
                 .scrollAwareHover { hovering in
+                    guard isHovering != hovering else { return }
                     withAnimation(AppAnimation.quick) { isHovering = hovering }
                 }
             } else {
@@ -144,6 +145,8 @@ struct SectionHeader: View {
             }
             Spacer()
         }
+        // Usually sits right above a horizontal shelf; see aboveHorizontalScroller.
+        .aboveHorizontalScroller()
     }
 }
 
@@ -153,17 +156,50 @@ struct PlayCountBadge: View {
     let count: Int
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.tight) {
+        CoverBadge {
             Image(systemName: "play.fill")
                 .font(.system(size: 8, weight: .bold))
+        } text: {
             Text(Formatters.playCount(count))
+        }
+    }
+}
+
+/// A platform's mark and a short fact, such as a playlist's song count, styled
+/// like `PlayCountBadge` so the two corners of a cover match.
+struct CoverInfoBadge: View {
+    let provider: MusicProvider
+    let text: String
+
+    var body: some View {
+        CoverBadge {
+            PlatformMark(provider: provider, size: 11)
+        } text: {
+            Text(text)
+        }
+    }
+}
+
+/// The small capsule laid on a cover's corner: an icon, then a short text.
+private struct CoverBadge<Icon: View, Label: View>: View {
+    @ViewBuilder let icon: () -> Icon
+    @ViewBuilder let text: () -> Label
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.tight) {
+            icon()
+            text()
                 .font(Theme.Typography.badge.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, Theme.Spacing.small)
         .padding(.vertical, Theme.Spacing.tight)
-        .background(.black.opacity(0.35), in: Capsule())
-        .background(.ultraThinMaterial.opacity(0.6), in: Capsule())
+        // A static fill, not a live material: shelves show dozens of these,
+        // and each backdrop blur is re-sampled every frame while the window
+        // scales (app switcher, player zoom), which made the home page stutter.
+        .background(.black.opacity(0.45), in: Capsule())
     }
 }
 

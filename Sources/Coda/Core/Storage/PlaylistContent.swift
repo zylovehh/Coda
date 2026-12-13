@@ -22,16 +22,16 @@ final class PlaylistContent: ObservableObject {
     private var recommendationReplacements: [Int: Track] = [:]
     private var removedTrackIDs: Set<Int> = []
     private var loadGeneration = 0
-    private let detailLoader: (Int) async throws -> NeteaseAPI.PlaylistDetailResponse
-    private let tracksLoader: ([Int]) async throws -> NeteaseAPI.SongDetailResponse
+    private let detailLoader: (Int) async throws -> PlaylistDetailPage
+    private let tracksLoader: ([Int]) async throws -> SongDetailPage
     private let snapshots: PlaylistSnapshotStore?
     private let accountScope: @MainActor () -> String?
 
     init(playlistID: Int,
          snapshots: PlaylistSnapshotStore? = .shared,
          accountScope: @escaping @MainActor () -> String? = { AccountStore.shared.offlineScope },
-         detailLoader: @escaping (Int) async throws -> NeteaseAPI.PlaylistDetailResponse = { try await NeteaseAPI.playlistDetail(id: $0) },
-         tracksLoader: @escaping ([Int]) async throws -> NeteaseAPI.SongDetailResponse = { try await NeteaseAPI.songDetails(ids: $0) }) {
+         detailLoader: @escaping (Int) async throws -> PlaylistDetailPage = { try await MusicLibrary.playlistDetail(id: $0) },
+         tracksLoader: @escaping ([Int]) async throws -> SongDetailPage = { try await MusicLibrary.songDetails(ids: $0) }) {
         self.playlistID = playlistID
         self.detailLoader = detailLoader
         self.tracksLoader = tracksLoader
@@ -40,7 +40,7 @@ final class PlaylistContent: ObservableObject {
     }
 
     var canDownloadAll: Bool {
-        guard MusicProviderContext.shared.current.supportsDownloads, let detail, !isLoading, !isLoadingMore, !tracks.isEmpty else { return false }
+        guard let detail, !isLoading, !isLoadingMore, !tracks.isEmpty else { return false }
         return detail.trackIds.count == detail.trackCount && Set(tracks.map(\.id)) == Set(detail.trackIds.map(\.id))
     }
 

@@ -9,13 +9,13 @@ struct DownloadedMusicView: View {
     private let player = PlayerService.shared
     @Environment(\.openDestination) private var openDestination
     private var trackLayout = MusicLibraryTrackLayout()
+    private var phoneLayout = PhonePageLayout()
     @State private var filter = ""
     @State private var sort: MusicLibrarySort = .original
     @State private var isSelecting = false
     @State private var selectedIDs: Set<Int> = []
     @State private var confirmRemoval = false
     @State private var pendingRemoval: Set<Int> = []
-    @State private var removalScope: String?
     @State private var isRemoving = false
 
     init(collectionID: String? = nil) {
@@ -29,47 +29,52 @@ struct DownloadedMusicView: View {
     var body: some View {
         let displayed = trackLayout.usesPanel ? sort.tracks(tracks, matching: filter) : tracks
         let visible = !downloads.isReady && downloads.errorMessage == nil ? [] : displayed
-        TrackListScrollView(trackIDs: visible.map(\.id), spacing: Theme.Spacing.component) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.component) {
-                if !downloads.isReady && downloads.errorMessage == nil {
-                    MusicLibraryHeaderSkeleton(showsSaveButton: false)
-                } else if isSelecting {
-                    selectionHeader(tracks: displayed)
-                } else if trackLayout.usesPanel {
-                    MusicLibraryHeader(title: collection?.name ?? String(localized: "已下载"),
-                                       icon: "arrow.down.circle.fill", tracks: tracks,
-                                       filter: $filter, sort: $sort, selectDownloads: {
-                                           selectedIDs = []
-                                           isSelecting = true
-                                       }, downloadTaskCount: pendingCount, openDownloadTasks: {
-                                           openDestination(.downloadTasks)
-                                       }) {
-                        player.play(tracks: displayed, source: .none)
-                    }
-                } else { header(tracks: displayed) }
-
-                if !downloads.isReady, downloads.errorMessage == nil {
-                    MusicLibraryLoadingView()
-                } else if let error = downloads.errorMessage, displayed.isEmpty {
-                    EmptyStateView(icon: "exclamationmark.triangle", title: "无法读取下载", subtitle: LocalizedStringKey(error))
-                        .frame(minHeight: 300)
-                } else if displayed.isEmpty {
-                    EmptyStateView(icon: "arrow.down.circle", title: "还没有下载歌曲",
-                                   subtitle: "在歌曲菜单或歌单页面选择下载，即可离线收听")
-                        .frame(minHeight: 300)
+        SongCollectionSplitPage {
+            if !downloads.isReady && downloads.errorMessage == nil {
+                MusicLibraryHeaderSkeleton(showsSaveButton: false)
+            } else if isSelecting && phoneLayout.isEnabled {
+                selectionHeader(tracks: displayed)
+            } else {
+                MusicLibraryHeader(title: collection?.name ?? String(localized: "已下载"),
+                                   icon: "arrow.down.circle.fill", tracks: tracks,
+                                   filter: $filter, sort: $sort, selectDownloads: {
+                                       selectedIDs = []
+                                       isSelecting = true
+                                   }, downloadTaskCount: pendingCount, openDownloadTasks: {
+                                       openDestination(.downloadTasks)
+                                   }) {
+                    player.play(tracks: displayed, source: .none)
                 }
             }
-        } rows: { layout in
-            TrackListView(tracks: visible, style: trackLayout.usesPanel ? .likedMusic : .full,
-                          showsLikeButton: !trackLayout.usesPanel, showsAlbumSubtitle: trackLayout.usesPanel,
-                          columns: trackLayout.columns, source: .none, selection: isSelecting ? $selectedIDs : nil,
-                          layout: layout)
+        } content: {
+            if isSelecting && !phoneLayout.isEnabled {
+                selectionHeader(tracks: displayed)
+            }
+            if !downloads.isReady, downloads.errorMessage == nil {
+                MusicLibraryLoadingView()
+            } else if let error = downloads.errorMessage, tracks.isEmpty {
+                EmptyStateView(icon: "exclamationmark.triangle", title: "无法读取下载", subtitle: LocalizedStringKey(error))
+                    .frame(minHeight: 300)
+            } else if tracks.isEmpty {
+                EmptyStateView(icon: "arrow.down.circle", title: "还没有下载歌曲")
+                    .frame(minHeight: 300)
+            } else if displayed.isEmpty {
+                EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
+                               subtitle: "试试其他歌名、歌手或专辑")
+                    .frame(minHeight: 180)
+            } else {
+                MusicTrackPanel(
+                    tracks: visible,
+                    source: .none,
+                    showsLikeButton: false,
+                    selection: isSelecting ? $selectedIDs : nil
+                )
                 .disabled(isRemoving)
-                .musicLibraryTrackPanel(trackLayout.usesPanel)
-        } footer: {
-            PlayerClearanceSpacer()
+            }
         }
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
+        .phoneCoverFlow(title: collection?.name ?? String(localized: "已下载"), tracks: displayed, isLoading: !downloads.isReady && downloads.errorMessage == nil,
+                        cover: nil, source: .none, context: nil)
         // NavigationStack keeps its previous page behind this destination.
         // Give the music page a surface so transparent scroll content cannot
         // show the previous list through a saved-collection page.
@@ -80,7 +85,7 @@ struct DownloadedMusicView: View {
         #endif
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
-            guard let ticket = refreshGate.begin(key: downloads.accountScope ?? "pending", lifetime: 60, force: force) else { return }
+            guard let ticket = refreshGate.begin(key: "downloads", lifetime: 60, force: force) else { return }
             await downloads.refreshLibrary()
             refreshGate.finish(ticket, success: true)
         }
@@ -99,12 +104,6 @@ struct DownloadedMusicView: View {
         .onChange(of: displayed.map(\.id)) { ids in
             selectedIDs.formIntersection(ids)
             if ids.isEmpty { isSelecting = false }
-        }
-        .onChange(of: downloads.accountScope) { _ in
-            selectedIDs = []
-            isSelecting = false
-            confirmRemoval = false
-            pendingRemoval = []
         }
         .alert("移除所选的 \(pendingRemoval.count) 首下载？", isPresented: $confirmRemoval) {
             Button("移除下载", role: .destructive) { removeSelection() }
@@ -128,11 +127,17 @@ struct DownloadedMusicView: View {
             .accessibilityIdentifier("select-all-downloads")
             Button("移除下载", role: .destructive) {
                 pendingRemoval = selectedIDs.intersection(ids)
-                removalScope = downloads.accountScope
                 confirmRemoval = true
             }
             .disabled(selectedIDs.isEmpty)
             .accessibilityIdentifier("remove-selected-downloads")
+            if !phoneLayout.isEnabled {
+                Button("完成") {
+                    selectedIDs = []
+                    isSelecting = false
+                }
+                .accessibilityIdentifier("finish-select-downloads")
+            }
         }
         .font(Theme.Typography.body.weight(.medium))
         .buttonStyle(.borderless)
@@ -142,14 +147,12 @@ struct DownloadedMusicView: View {
     }
 
     private func removeSelection() {
-        let ids = pendingRemoval, scope = removalScope
-        guard !ids.isEmpty, downloads.accountScope == scope else { return }
+        let ids = pendingRemoval
+        guard !ids.isEmpty else { return }
         isRemoving = true
         Task {
             defer { isRemoving = false }
-            guard downloads.accountScope == scope else { return }
             let succeeded = await downloads.deleteLocalAudio(trackIDs: ids)
-            guard downloads.accountScope == scope else { return }
             selectedIDs.subtract(ids)
             pendingRemoval = []
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
@@ -189,20 +192,14 @@ struct DownloadedMusicView: View {
 
     private func actionRow(tracks: [Track]) -> some View {
         HStack(spacing: Theme.Spacing.small) {
-            playAllButton(tracks: tracks)
             downloadQueueButton
+            playAllButton(tracks: tracks)
         }
         .fixedSize(horizontal: true, vertical: false)
     }
 
     private var downloadQueueButton: some View {
-        Menu {
-            Button { openDestination(.downloadTasks) } label: {
-                Label("下载任务 (\(pendingCount))", systemImage: "arrow.down.circle")
-            }
-        } label: { MusicLibraryMoreLabel() }
-        .buttonStyle(.pressable)
-        .accessibilityLabel("更多操作")
+        DownloadTasksButton(count: pendingCount, compact: true) { openDestination(.downloadTasks) }
     }
 
     private func playAllButton(tracks: [Track]) -> some View {
@@ -228,30 +225,30 @@ struct DownloadTasksView: View {
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var confirmCancelAll = false
 
-    private var displayedJobs: [DownloadJob] {
-        let jobs = downloads.pendingJobs
-        return jobs.filter { $0.status.isWorking } + jobs.filter { !$0.status.isWorking }
+    private func displayedJobs(from pending: [DownloadJob]) -> [DownloadJob] {
+        pending.filter { $0.status.isWorking } + pending.filter { !$0.status.isWorking }
     }
 
     var body: some View {
+        let pending = downloads.pendingJobs
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
                 HStack(spacing: Theme.Spacing.small) {
-                    Text("任务：\(downloads.pendingJobs.count)")
+                    Text("任务：\(pending.count)")
                         .font(Theme.Typography.caption).foregroundStyle(.secondary)
                     Spacer()
-                    taskButton("全部暂停", icon: "pause.fill", enabled: downloads.pendingJobs.contains { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
+                    taskButton("全部暂停", icon: "pause.fill", enabled: pending.contains { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
                         Task { await downloads.pauseAll() }
                     }
-                    taskButton("继续全部", icon: "play.fill", enabled: downloads.pendingJobs.contains { $0.status.canResume }) {
-                        let count = downloads.pendingJobs.filter { $0.status.canResume }.count
+                    taskButton("继续全部", icon: "play.fill", enabled: pending.contains { $0.status.canResume }) {
+                        let count = pending.filter { $0.status.canResume }.count
                         MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                             Task { await downloads.resumeAll(allowsMetered: metered) }
                         }
                     }
                     Menu {
                         Button("重试失败任务") {
-                            let count = downloads.pendingJobs.filter { [.failed, .unavailable].contains($0.status) }.count
+                            let count = pending.filter { [.failed, .unavailable].contains($0.status) }.count
                             MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
                                 Task { await downloads.resumeAll(failedOnly: true, allowsMetered: metered) }
                             }
@@ -268,17 +265,17 @@ struct DownloadTasksView: View {
                     #endif
                     .fixedSize()
                     .accessibilityLabel("更多下载操作")
-                    .disabled(downloads.pendingJobs.isEmpty)
+                    .disabled(pending.isEmpty)
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
                 .pageHeaderTopPadding(Theme.Spacing.control)
 
-                if downloads.pendingJobs.isEmpty {
+                if pending.isEmpty {
                     EmptyStateView(icon: "arrow.down.circle", title: "暂无下载任务")
                         .frame(minHeight: 300)
                 } else {
                     LazyVStack(spacing: Theme.Spacing.small) {
-                        ForEach(displayedJobs) { job in
+                        ForEach(displayedJobs(from: pending)) { job in
                             DownloadTaskRow(job: job, manager: downloads, progress: downloads.progress)
                         }
                     }
@@ -310,6 +307,12 @@ struct DownloadTasksView: View {
 }
 
 private struct DownloadTaskRow: View {
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
     let job: DownloadJob
     @ObservedObject var manager: DownloadManager
     @ObservedObject var progress: DownloadProgress
@@ -353,7 +356,7 @@ private struct DownloadTaskRow: View {
                     Text(job.errorMessage ?? (waitsForWiFi ? String(localized: "等待 Wi-Fi") : job.status.label))
                     Spacer(minLength: 8)
                     if expected > 0 {
-                        Text("\(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: expected, countStyle: .file))")
+                        Text("\(Self.byteFormatter.string(fromByteCount: received)) / \(Self.byteFormatter.string(fromByteCount: expected))")
                             .monospacedDigit()
                     }
                 }.font(Theme.Typography.caption).foregroundStyle(.secondary)
@@ -378,6 +381,8 @@ private struct DownloadTaskRow: View {
                 #else
                 .frame(width: 44, height: 44)
                 #endif
+                // Without a shape only the glyph is tappable, which a finger misses.
+                .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
         .foregroundStyle(.secondary)
@@ -389,14 +394,11 @@ struct TrackDownloadActions: View {
     let track: Track
     var showsIcons = false
     @ObservedObject private var downloads = DownloadManager.shared
-    @EnvironmentObject private var account: AccountStore
-    @EnvironmentObject private var settings: SettingsManager
-    @Environment(\.openLogin) private var openLogin
 
     private var job: DownloadJob? { downloads.jobsByTrackID[track.id] }
 
     var body: some View {
-        if account.provider.supportsDownloads && track.platformSong?.kugouCloud == nil { downloadBody }
+        if track.platformSong?.kugou?.cloud == nil { downloadBody }
     }
 
     @ViewBuilder private var downloadBody: some View {
@@ -414,7 +416,9 @@ struct TrackDownloadActions: View {
         } else if let job, job.status.canResume {
             Button { resume(job) } label: { actionLabel("继续下载", systemImage: "play") }
         } else {
-            Button { enqueue() } label: { actionLabel("下载", systemImage: "arrow.down.circle") }
+            Button { MeteredDownloadCenter.shared.chooseSource(for: track) } label: {
+                actionLabel("下载…", systemImage: "arrow.down.circle")
+            }
         }
     }
 
@@ -429,13 +433,6 @@ struct TrackDownloadActions: View {
             Task { await downloads.resume(job.id, allowsMetered: metered) }
         }
     }
-
-    private func enqueue() {
-        guard account.isLoggedIn else { openLogin(); return }
-        MeteredDownloadCenter.shared.request(bulk: false, count: 1, network: downloads.network) { metered in
-            Task { await downloads.enqueue(track: track, quality: settings.audioQuality.rawValue, allowsMetered: metered) }
-        }
-    }
 }
 
 struct DownloadCollectionButton: View {
@@ -447,13 +444,10 @@ struct DownloadCollectionButton: View {
     var menuPresentation = false
     @ObservedObject private var downloads = DownloadManager.shared
     @ObservedObject private var progress = DownloadManager.shared.progress
-    @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
-    @Environment(\.openLogin) private var openLogin
     @State private var isSubmitting = false
     @State private var confirmRemoval = false
     @State private var pendingRemoval: Set<Int> = []
-    @State private var removalScope: String?
     @State private var isRemoving = false
 
     private var collectionJobs: [DownloadJob] { downloads.jobs.filter { $0.owners.contains(owner) } }
@@ -489,12 +483,22 @@ struct DownloadCollectionButton: View {
     }
 
     var body: some View {
-        if account.provider.supportsDownloads && !tracks.contains(where: { $0.platformSong?.kugouCloud != nil }) { downloadBody }
+        if !tracks.contains(where: { $0.platformSong?.kugou?.cloud != nil }) { downloadBody }
+    }
+
+    /// A fresh download, where a tier can be chosen; stop, resume and remove stay plain actions.
+    private var offersQualityChoice: Bool {
+        !isActive && !canResume && !isComplete && enabled && !tracks.isEmpty && !isSubmitting && !isRemoving
     }
 
     @ViewBuilder private var downloadBody: some View {
         Group {
-            actionButton
+            if menuPresentation && offersQualityChoice {
+                DownloadQualityMenu(title: "下载全部") { activate(quality: $0) }
+                    .accessibilityIdentifier("collection-download-\(owner)")
+            } else {
+                actionButton
+            }
             if menuPresentation { auxiliaryActions }
         }
     }
@@ -524,10 +528,6 @@ struct DownloadCollectionButton: View {
         } message: {
             Text("其他歌单中的相同歌曲也会移除下载。")
         }
-        .onChange(of: downloads.accountScope) { _ in
-            confirmRemoval = false
-            pendingRemoval = []
-        }
         .contextMenu {
             if !menuPresentation { auxiliaryActions }
         }
@@ -535,11 +535,12 @@ struct DownloadCollectionButton: View {
 
     @ViewBuilder
     private var auxiliaryActions: some View {
+        if !menuPresentation, offersQualityChoice {
+            DownloadQualityMenu(title: "下载全部") { activate(quality: $0) }
+        }
         if collectionJobs.contains(where: { [.queued, .resolving, .downloading, .waitingNetwork].contains($0.status) }) {
             Button("暂停下载") {
-                Task { [scope = downloads.accountScope] in
-                    guard downloads.accountScope == scope else { return }
-                    await downloads.pauseCollection(owner)
+                Task { await downloads.pauseCollection(owner)
                 }
             }
         }
@@ -547,19 +548,13 @@ struct DownloadCollectionButton: View {
             Button("继续下载") {
                 let count = collectionJobs.filter { $0.status.canResume }.count
                 MeteredDownloadCenter.shared.request(bulk: true, count: count, network: downloads.network) { metered in
-                    Task { [scope = downloads.accountScope] in
-                        guard downloads.accountScope == scope else { return }
-                        await downloads.resumeCollection(owner, allowsMetered: metered)
-                    }
+                    Task { await downloads.resumeCollection(owner, allowsMetered: metered) }
                 }
             }
         }
         if canResume || (isActive && !menuPresentation) {
             Button("停止下载") {
-                Task { [scope = downloads.accountScope] in
-                    guard downloads.accountScope == scope else { return }
-                    await downloads.cancelCollection(owner)
-                }
+                Task { await downloads.cancelCollection(owner) }
             }
         }
         if !downloadedIDs.isEmpty && (!menuPresentation || !isComplete) {
@@ -567,28 +562,27 @@ struct DownloadCollectionButton: View {
         }
     }
 
-    private func activate() {
+    private func activate() { activate(quality: nil) }
+
+    private func activate(quality: AudioQuality?) {
         guard !isSubmitting, !isRemoving else { return }
-        if !isActive && !canResume && isComplete { requestRemoval(); return }
-        guard account.isLoggedIn else { openLogin(); return }
+        if quality == nil && !isActive && !canResume && isComplete { requestRemoval(); return }
         if isActive {
             isSubmitting = true
-            Task { [scope = downloads.accountScope] in
+            Task {
                 defer { isSubmitting = false }
-                guard downloads.accountScope == scope else { return }
                 await downloads.cancelCollection(owner)
             }
             return
         }
+        let level = (quality ?? settings.preferredDownloadQuality).rawValue
         MeteredDownloadCenter.shared.request(bulk: true, count: tracks.count, network: downloads.network) { metered in
             isSubmitting = true
-            Task { [scope = downloads.accountScope] in
+            Task {
                 defer { isSubmitting = false }
-                guard downloads.accountScope == scope else { return }
                 await downloads.resumeCollection(owner, allowsMetered: metered)
-                guard downloads.accountScope == scope else { return }
                 await downloads.enqueue(tracks: tracks, owner: owner, name: name,
-                                        quality: settings.audioQuality.rawValue, allowsMetered: metered)
+                                        quality: level, allowsMetered: metered)
             }
         }
     }
@@ -596,19 +590,16 @@ struct DownloadCollectionButton: View {
     private func requestRemoval() {
         pendingRemoval = downloadedIDs
         guard !pendingRemoval.isEmpty else { return }
-        removalScope = downloads.accountScope
         confirmRemoval = true
     }
 
     private func removeDownloads() {
-        let ids = pendingRemoval, scope = removalScope
-        guard !ids.isEmpty, downloads.accountScope == scope, !isRemoving else { return }
+        let ids = pendingRemoval
+        guard !ids.isEmpty, !isRemoving else { return }
         isRemoving = true
         Task {
             defer { isRemoving = false }
-            guard downloads.accountScope == scope else { return }
             let succeeded = await downloads.deleteLocalAudio(trackIDs: ids)
-            guard downloads.accountScope == scope else { return }
             pendingRemoval = []
             if !succeeded { ToastCenter.shared.show(String(localized: "部分下载未能移除，请重试")) }
         }

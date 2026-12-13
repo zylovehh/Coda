@@ -170,39 +170,6 @@ struct TimedLyricLine: Identifiable, Hashable, Sendable {
         return String(hash, radix: 16)
     }
 
-    var hasTranslation: Bool {
-        guard let translation else { return false }
-        return !translation
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty
-    }
-
-    var hasRomanization: Bool {
-        guard let romanization else { return false }
-        return !romanization
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty
-    }
-
-    func makePseudoSyllables() -> [LyricSyllable] {
-        guard syllables.isEmpty,
-              let duration,
-              duration > 0 else { return [] }
-
-        let characters = Array(text)
-        guard !characters.isEmpty else { return [] }
-
-        let characterDuration = duration / Double(characters.count)
-        return characters.enumerated().map { index, character in
-            let startTime = time + Double(index) * characterDuration
-            return LyricSyllable(
-                text: String(character),
-                startTime: startTime,
-                endTime: startTime + characterDuration
-            )
-        }
-    }
-
     func attachingTranslation(_ translation: String?) -> TimedLyricLine {
         TimedLyricLine(
             id: id,

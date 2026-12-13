@@ -19,7 +19,8 @@ async def deploy(app: Path, udid: str) -> None:
     configuration = Path(__file__).resolve().parent.parent / 'Config/AppIdentity.xcconfig'
     identity = next(line.split('=', 1)[1].strip() for line in configuration.read_text().splitlines()
                     if line.startswith('CODA_BUNDLE_IDENTIFIER ='))
-    expected = identity + '.dev'
+    # Real devices use .dev2: the free team can no longer register .dev (expired App ID).
+    expected = identity + '.dev2'
     if info.get('CFBundleIdentifier') != expected:
         raise RuntimeError('Expected a signed Coda Dev app bundle')
     device = await usbmux.select_device(udid, connection_type='Network')

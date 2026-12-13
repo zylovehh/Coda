@@ -1,10 +1,8 @@
 import SwiftUI
 
-/// Product information, updates, project links and notices, shown inline in
-/// Settings. `licensesRoute` is pushed on the hosting stack, which differs per
-/// platform; the disclaimer sheet is hosted on the Form by the caller.
-struct AboutSections<LicensesRoute: Hashable>: View {
-    let licensesRoute: LicensesRoute
+/// Product information, updates, project links and notices: the content of
+/// Settings › 关于. The disclaimer sheet is hosted on the Form by the caller.
+struct AboutSections: View {
     @Binding var showsDisclaimer: Bool
     private let info = AppAboutInfo()
 
@@ -31,6 +29,9 @@ struct AboutSections<LicensesRoute: Hashable>: View {
                 AboutLinkRow(title: "GitHub 仓库", systemImage: "chevron.left.forwardslash.chevron.right",
                              detail: info.repository, url: url)
             }
+            if let url = info.communityURL {
+                AboutLinkRow(title: "交流群", systemImage: "bubble.left.and.bubble.right", detail: "Telegram", url: url)
+            }
             if let url = info.issuesURL {
                 AboutLinkRow(title: "问题反馈", systemImage: "exclamationmark.bubble", detail: nil, url: url)
             }
@@ -38,7 +39,7 @@ struct AboutSections<LicensesRoute: Hashable>: View {
                 AboutLinkRow(title: "版本发布", systemImage: "shippingbox", detail: nil, url: url)
             }
 
-            NavigationLink(value: licensesRoute) {
+            NavigationLink(value: Destination.settings(.licenses)) {
                 Label("开源许可与致谢", systemImage: "doc.text")
             }
             .pageFormNavigationRow()
@@ -52,12 +53,9 @@ struct AboutSections<LicensesRoute: Hashable>: View {
             }
             .buttonStyle(.plain)
         } header: {
-            Text("关于")
+            SettingsPageHeader("关于")
         } footer: {
-            VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                Text("Coda 以 GNU AGPL v3.0 开源，使用并参考了多个开源项目。")
-                Text("Coda 是非官方的第三方客户端，与各音乐平台无关。音乐内容与数据均来自当前选择的音乐平台，版权归原权利人所有。")
-            }
+            Text("Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。")
         }
     }
 }
@@ -110,7 +108,10 @@ private struct AboutHeader: View {
     }
 }
 
-private struct AppIconImage: View {
+/// Also the sidebar's identity mark.
+struct AppIconImage: View {
+    var cornerRadius: CGFloat = 16
+
     var body: some View {
         #if os(macOS)
         Image(nsImage: NSApp.applicationIconImage)
@@ -121,7 +122,7 @@ private struct AppIconImage: View {
             Image(uiImage: icon)
                 .resizable()
                 .scaledToFit()
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         } else {
             Image(systemName: "music.note")
                 .font(.system(size: 40, weight: .semibold))

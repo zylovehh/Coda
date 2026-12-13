@@ -796,15 +796,30 @@ private struct CoverRotationBackdrop: UIViewControllerRepresentable {
 
 public struct IOSMainWindow: View {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var player = PlayerService.shared
+    // The root observes neither the player nor its chrome flags, so playback
+    // updates (buffering, quality, lyrics, queue, volume) do not re-diff the
+    // entire iOS/iPadOS tree, and opening or closing the player leaves the tab
+    // view alone: a pass that reconfigured it would hand UIKit a fresh, empty
+    // mini player accessory mid-zoom, and the player would grow out of, or
+    // land back with a flash in place of, the mini player. What follows the
+    // flags reads them in the `PlayerChrome…` modifiers below.
+    private var player: PlayerService { PlayerService.shared }
     @StateObject private var account = AccountStore.shared
     @StateObject private var settings = SettingsManager.shared
     @StateObject private var toasts = ToastCenter.shared
     @StateObject private var updater = IOSUpdater.shared
     @StateObject private var artworkStore = NowPlayingArtworkStore()
     @State private var pendingPlayerDestination: (() -> Void)?
+    @State private var destinationRouter = DestinationRouter()
+    @State private var loginRouter = ActionRouter()
     @Namespace private var nowPlayingTransition
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// A turned iPhone swaps the tab bar for `LandscapeChromeBar`.
+    private var isPhoneLandscape: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && verticalSizeClass == .compact
+    }
 
     /// The app's intended scheme, read on this ancestor so the search-active
     /// tab environment can't invert it (#31).
@@ -813,6 +828,17 @@ public struct IOSMainWindow: View {
     }
 
     @State private var selectedTab: IOSTab = .home
+    /// The tab the iOS 16–25 tab stack is moved to. Only the push animates; the pages
+    /// themselves change at once, so nothing inside them drifts.
+    @State private var pagerTab: IOSTab = .home
+    /// The tab being pushed out while the next is pushed in (iOS 16–25 tab stack).
+    @State private var leavingTab: IOSTab?
+    @State private var slideCount = 0
+    /// The iOS 26 TabView's own selection. A plain `@State` binding, like the one 0.1.4
+    /// gave it: with the computed `tabSelection` the Now Playing zoom lost the mini
+    /// player as its source (see `iOS26TabInterface`).
+    @State private var nativeTab: IOSTab = .home
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showLogin = false
     @State private var homePath: [Destination] = []
@@ -822,11 +848,25 @@ public struct IOSMainWindow: View {
 
     public init() {}
 
+    private static func applyWindowStyle(_ appearance: AppAppearance) {
+        let style: UIUserInterfaceStyle = switch appearance {
+        case .auto: .unspecified
+        case .light: .light
+        case .dark: .dark
+        }
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            for window in scene.windows { window.overrideUserInterfaceStyle = style }
+        }
+    }
+
     public var body: some View {
         presentationRoot
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
-            .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !player.showNowPlaying))
-            .modifier(MeteredDownloadAlert(enabled: !player.showNowPlaying))
+            .modifier(PlayerChromeGate { showsNowPlaying in
+                OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !showsNowPlaying)
+            })
+            .modifier(PlayerChromeGate { MeteredDownloadAlert(enabled: !$0) })
+            .modifier(AddToPlaylistPresentation())
             .environmentObject(player)
             .environmentObject(account)
         .onChange(of: account.sessionRevision) { _ in
@@ -837,9 +877,15 @@ public struct IOSMainWindow: View {
             .environmentObject(artworkStore)
             .tint(Theme.accent)
             .preferredColorScheme(settings.appearance.colorScheme)
-            .environment(\.openLogin, { showLogin = true })
-            .environment(\.openDestination, openDestination)
+            // `.preferredColorScheme(nil)` does not reliably hand a fixed theme
+            // back to the system; set the windows' own style too.
+            .onAppear { Self.applyWindowStyle(settings.appearance) }
+            .onChange(of: settings.appearance) { Self.applyWindowStyle($0) }
+            .environment(\.openLogin, loginRouter.action { showLogin = true })
+            .environment(\.openDestination, destinationRouter.action(openDestination))
             .modifier(PlaybackLifecycle())
+            .modifier(PluginInterfaceHost())
+            .modifier(PlayerChromeGate { ScreenAwake(enabled: settings.keepNowPlayingAwake && $0) })
             .task {
                 // Prepare independently of authentication/download setup and page transitions.
                 _ = await ArtworkFlowRenderer.prepared()
@@ -857,26 +903,10 @@ public struct IOSMainWindow: View {
             .sheet(isPresented: $updater.showSheet) {
                 IOSUpdaterSheet()
             }
-            .sheet(isPresented: $showLogin) {
-                LoginSheet()
-                    .environmentObject(account)
-                    .environmentObject(toasts)
-            }
+            .loginSheet(isPresented: $showLogin)
             .modifier(FirstLaunchOnboarding())
-            .overlay(alignment: .top) {
-                VStack(spacing: 8) {
-                    if !player.showNowPlaying, let toast = toasts.current {
-                        ToastView(toast: toast)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    if !player.hasCurrentTrack {
-                        PlaybackHandoffBanner()
-                    }
-                }
-                .padding(.top, 8)
-            }
+            .modifier(PlayerChromeTopOverlay(toasts: toasts))
             .animation(.spring(duration: 0.3), value: toasts.current)
-            .animation(.spring(duration: 0.35), value: player.hasCurrentTrack)
     }
 
     /// The player loads its own artwork; the shared copy serves the ambient background.
@@ -896,24 +926,24 @@ public struct IOSMainWindow: View {
     @available(iOS 18.0, *)
     private var zoomNowPlayingRoot: some View {
         appContent
-            .fullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
-                systemNowPlayingPresentation
+            .modifier(PlayerChromeCover(style: .fullScreen, onDismiss: finishPlayerDismissal) { isPresented in
+                systemNowPlayingPresentation(isPresented: isPresented)
                     .navigationTransition(
                         .zoom(
                             sourceID: NowPlayingTransitionID.surface,
                             in: nowPlayingTransition
                         )
                     )
-            }
+            })
     }
 
     @ViewBuilder
-    private var systemNowPlayingPresentation: some View {
+    private func systemNowPlayingPresentation(isPresented: Binding<Bool>) -> some View {
         if #available(iOS 16.4, *) {
-            nowPlayingPresentation()
+            nowPlayingPresentation(isPresented: isPresented)
                 .presentationBackground(.clear)
         } else {
-            nowPlayingPresentation()
+            nowPlayingPresentation(isPresented: isPresented)
         }
     }
 
@@ -923,31 +953,29 @@ public struct IOSMainWindow: View {
     /// zooms out of the mini player and closes by handle drag on its own.
     private var coverNowPlayingRoot: some View {
         appContent
-            .background(
-                OverFullScreenCover(isPresented: $player.showNowPlaying, onDismiss: finishPlayerDismissal) {
-                    systemNowPlayingPresentation
-                        .transaction { transaction in
-                            guard CoverRotation.isActive else { return }
-                            transaction.animation = nil
-                            transaction.disablesAnimations = true
-                        }
-                        .background(CoverRotationBackdrop())
-                        // A UIKit presentation does not inherit this tree's environment.
-                        .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
-                        .environmentObject(player)
-                        .environmentObject(account)
-                        .environmentObject(settings)
-                        .environmentObject(toasts)
-                        .environmentObject(artworkStore)
-                        .tint(Theme.accent)
-                        .preferredColorScheme(settings.appearance.colorScheme)
-                        .environment(\.openLogin, { showLogin = true })
-                        .environment(\.openDestination, openDestination)
-                        // iPadOS 16 does not keep scenePhase current inside a
-                        // UIKit-presented host; pass the window's own phase.
-                        .environment(\.scenePhase, scenePhase)
-                }
-            )
+            .modifier(PlayerChromeCover(style: .overFullScreen, onDismiss: finishPlayerDismissal) { isPresented in
+                systemNowPlayingPresentation(isPresented: isPresented)
+                    .transaction { transaction in
+                        guard CoverRotation.isActive else { return }
+                        transaction.animation = nil
+                        transaction.disablesAnimations = true
+                    }
+                    .background(CoverRotationBackdrop())
+                    // A UIKit presentation does not inherit this tree's environment.
+                    .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
+                    .environmentObject(player)
+                    .environmentObject(account)
+                    .environmentObject(settings)
+                    .environmentObject(toasts)
+                    .environmentObject(artworkStore)
+                    .tint(Theme.accent)
+                    .preferredColorScheme(settings.appearance.colorScheme)
+                    .environment(\.openLogin, loginRouter.action { showLogin = true })
+                    .environment(\.openDestination, destinationRouter.action(openDestination))
+                    // iPadOS 16 does not keep scenePhase current inside a
+                    // UIKit-presented host; pass the window's own phase.
+                    .environment(\.scenePhase, scenePhase)
+            })
     }
 
     private func openPlayerDestination(_ destination: Destination) {
@@ -960,9 +988,11 @@ public struct IOSMainWindow: View {
     }
 
     private func finishPlayerDismissal() {
-        let destination = pendingPlayerDestination
+        // Only when a destination waits: writing even `nil` to this closure
+        // state re-renders the window as the zoom lands (see `player` above).
+        guard let destination = pendingPlayerDestination else { return }
         pendingPlayerDestination = nil
-        destination?()
+        destination()
     }
 
     @ViewBuilder
@@ -979,6 +1009,42 @@ public struct IOSMainWindow: View {
             // 主题背景现在画在 tabStack 里、每个标签页的页面上。
             tabInterface
                 .overlay {
+                    let path = binding(for: selectedTab)
+                    Group {
+                        if let page = PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) {
+                            PhoneCoverFlow(page: page,
+                                           previous: path.wrappedValue.isEmpty ? nil
+                                               : PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue.dropLast()),
+                                           onBack: path.wrappedValue.isEmpty ? nil : { slide(forward: false) { _ = path.wrappedValue.popLast() } },
+                                           current: coverFlowShortcut(path: path.wrappedValue),
+                                           onShortcut: applyShortcut,
+                                           onLeaveShortcut: openShortcut,
+                                           pageAfter: coverFlowPage(after:))
+                                .transition(coverFlowTransition)
+                        }
+                    }
+                    // Cover Flow is pushed over ordinary pages as it comes and goes, as the pages below are.
+                    .animation(reduceMotion ? AppAnimation.standard : AppAnimation.PageSlide.animation,
+                               value: PhoneCoverFlow.Page(tab: selectedTab, path: path.wrappedValue) != nil)
+                }
+                .overlay {
+                    if isPhoneLandscape {
+                        // Above Cover Flow, so the bar and the back button stay put while it is
+                        // pushed in and out; while a row is up they act through it.
+                        ZStack {
+                            Color.clear
+                            // Like the portrait tab bar, the tab stays marked on pages pushed below it.
+                            LandscapeChromeBar(current: coverFlowShortcut(path: binding(for: selectedTab).wrappedValue) ?? .tab(selectedTab),
+                                               transitionNamespace: nowPlayingTransition,
+                                               onSelect: selectLandscapeShortcut)
+                                .frame(maxHeight: .infinity, alignment: .bottom)
+                            landscapeBackButton
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        }
+                        .ignoresSafeArea()
+                    }
+                }
+                .overlay {
                     if settings.showMainWindowAmbientBackground {
                         MainWindowAmbientBackground(
                             colors: artworkStore.colors,
@@ -991,10 +1057,11 @@ public struct IOSMainWindow: View {
     }
 
     private func nowPlayingPresentation(
+        isPresented: Binding<Bool>,
         showsDismissIndicator: Bool = true
     ) -> some View {
         IOSNowPlayingPresentation(
-            isPresented: $player.showNowPlaying,
+            isPresented: isPresented,
             showsDismissIndicator: showsDismissIndicator,
             deferDismissCompletion: { pendingPlayerDestination = $0 }
         ) {
@@ -1026,40 +1093,69 @@ public struct IOSMainWindow: View {
     private var iOS26TabInterface: some View {
         iOS26TabView
             .tabBarMinimizeBehavior(.never)
+            // Turned, the tab bar gives way to `LandscapeChromeBar`. Neither is done with
+            // modifiers on the tabs themselves (`.toolbar(_:for: .tabBar)`,
+            // `.safeAreaInset`): with those in place the bar's bottom accessory stopped
+            // being found as the Now Playing zoom source, so the player grew out of, and
+            // shrank back into, the middle of the screen.
+            .contentMargins(.bottom, isPhoneLandscape ? LandscapeChromeBar.height : 0)
+            .background(NativeTabBarVisibility(hidesBar: isPhoneLandscape))
             .modifier(MiniPlayerAccessoryModifier(
                 transitionNamespace: nowPlayingTransition,
-                colorScheme: resolvedColorScheme
+                isEnabled: !isPhoneLandscape
             ))
     }
 
     @available(iOS 26.0, *)
     private var iOS26TabView: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $nativeTab) {
             Tab("推荐", systemImage: "house", value: .home) {
                 tabStack(.home) { HomeView() }
             }
             // A regular tab: the search field lives in the page, not the bar,
             // and the 精选 playlist shelves sit under it.
-            Tab("探索", systemImage: "magnifyingglass", value: .search) {
+            Tab("探索", systemImage: "safari", value: .search) {
                 tabStack(.search) { SearchView(query: "").id(account.sessionRevision) }
             }
-            Tab("我的", systemImage: "person.crop.circle", value: .library) {
+            Tab(value: .library) {
                 tabStack(.library) { LibraryView(showLogin: $showLogin) }
+            } label: {
+                Label {
+                    Text("音乐库")
+                } icon: {
+                    Image(uiImage: LibraryStackIcon.tabBarImage)
+                }
             }
+        }
+        // A tap on the bar goes through `tabSelection`, so it still pushes the pages;
+        // changes made from code (the landscape bar, Cover Flow) are mirrored back.
+        .onChange(of: nativeTab) { tab in
+            if tab != selectedTab { tabSelection.wrappedValue = tab }
+        }
+        .onChange(of: selectedTab) { tab in
+            if nativeTab != tab { nativeTab = tab }
         }
     }
     #endif
 
     private var customTabInterface: some View {
         ZStack(alignment: .bottom) {
-            ZStack {
-                page(.home) { tabStack(.home) { HomeView() } }
-                page(.search) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
-                page(.library) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
+            GeometryReader { proxy in
+                // Far enough that a page pushed aside shows nothing, safe areas included.
+                let width = proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
+                ZStack {
+                    page(.home, width: width) { tabStack(.home) { HomeView() } }
+                    page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
+                    page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
+                }
             }
+            // Changes made under Cover Flow's own row push follow at once.
+            .onChange(of: selectedTab) { pagerTab = $0 }
 
-            legacyBottomBar
-                .padding(.bottom, 6)
+            if !isPhoneLandscape {
+                legacyBottomBar
+                    .padding(.bottom, 6)
+            }
         }
     }
 
@@ -1070,10 +1166,155 @@ public struct IOSMainWindow: View {
                 .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
                 .nowPlayingTransitionSource(in: nowPlayingTransition)
 
-            GlassTabBar(items: IOSTab.barItems, selection: $selectedTab, onReselect: popToRoot)
+            GlassTabBar(items: IOSTab.barItems, selection: tabSelection, onReselect: popToRoot)
                 .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
         }
         .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+    }
+
+    /// With the title bar hidden in landscape, pages below the root still need a way back.
+    @ViewBuilder
+    private var landscapeBackButton: some View {
+        let path = binding(for: selectedTab)
+        if !path.wrappedValue.isEmpty {
+            Button {
+                if isCoverFlowUp, let back = CoverFlowControls.shared.back { return back() }
+                slide(forward: false) { _ = path.wrappedValue.popLast() }
+            } label: {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 44, height: 44)
+                    .compatGlass(interactive: true, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
+            .padding(.leading, LandscapeChromeBar.sideInset)
+            .padding(.top, 6)
+        }
+    }
+
+    private func coverFlowShortcut(path: [Destination]) -> LandscapeShortcut? {
+        guard let last = path.last else { return .tab(selectedTab) }
+        guard selectedTab == .library, path.count == 1 else { return nil }
+        let shortcut = LandscapeShortcut.library(last)
+        return LandscapeShortcut.trailing.contains(shortcut) ? shortcut : nil
+    }
+
+    /// A Cover Flow row is up: it handles the bar's buttons itself.
+    private var isCoverFlowUp: Bool {
+        isPhoneLandscape && PhoneCoverFlow.Page(tab: selectedTab, path: binding(for: selectedTab).wrappedValue) != nil
+    }
+
+    private func selectLandscapeShortcut(_ shortcut: LandscapeShortcut) {
+        if isCoverFlowUp, let select = CoverFlowControls.shared.select { return select(shortcut) }
+        openShortcut(shortcut)
+    }
+
+    /// The landscape bar's buttons, pushing the next page in from the side the
+    /// buttons' order points to. Between two Cover Flow rows the row pushes itself
+    /// (`PhoneCoverFlow.select`).
+    private func openShortcut(_ shortcut: LandscapeShortcut) {
+        let order = LandscapeShortcut.leading + LandscapeShortcut.trailing
+        let from = coverFlowShortcut(path: binding(for: selectedTab).wrappedValue).flatMap { order.firstIndex(of: $0) } ?? 0
+        slide(forward: (order.firstIndex(of: shortcut) ?? 0) >= from) { applyShortcut(shortcut) }
+    }
+
+    /// The Cover Flow row a shortcut would lead to, as `applyShortcut` leaves the paths.
+    private func coverFlowPage(after shortcut: LandscapeShortcut) -> PhoneCoverFlow.Page? {
+        switch shortcut {
+        case .tab(let tab):
+            let poppedToRoot = tab == .library || tab == selectedTab
+            return PhoneCoverFlow.Page(tab: tab, path: poppedToRoot ? [] : binding(for: tab).wrappedValue)
+        case .library(let destination):
+            return PhoneCoverFlow.Page(tab: .library, path: [destination])
+        }
+    }
+
+    // MARK: - Pushing pages
+
+    /// The tab bars select through here, so every switch pushes left or right.
+    private var tabSelection: Binding<IOSTab> {
+        Binding(get: { selectedTab }, set: { tab in
+            guard tab != selectedTab else { return }
+            // Native tab taps have already swapped the pages by now; the push still runs.
+            slide(forward: Self.order(of: tab) > Self.order(of: selectedTab), tapped: true) { selectedTab = tab }
+        })
+    }
+
+    private static func order(of tab: IOSTab) -> Int {
+        IOSTab.barItems.firstIndex { $0.tab == tab } ?? 0
+    }
+
+    /// Landscape Cover Flow comes in from the side the next page does, and leaves towards
+    /// the other. The bar above it stays put.
+    private var coverFlowTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        // Coming in, and going back to an ordinary page, Cover Flow pushes its own picture
+        // with Core Animation (`PhoneCoverFlow.enter`, `PhoneCoverFlow.exit`).
+        return .asymmetric(
+            insertion: .identity,
+            removal: .modifier(active: CoverFlowPush(phase: 1, leaving: true), identity: CoverFlowPush(phase: 0, leaving: true)))
+    }
+
+    /// Makes a change of page as a push from one side: tabs, landscape shortcuts and
+    /// Cover Flow coming or going all move the same way, with the same timing.
+    /// `tapped`: the native tab bar chose the tab itself, before this runs.
+    private func slide(forward: Bool, tapped: Bool = false, _ change: @escaping () -> Void) {
+        PageSlideDirection.forward = forward
+        PageSlideDirection.leavingForward = forward
+        let from = selectedTab
+        leavingTab = from
+        // A tab chosen from code (the landscape bar): the native tab view would fade the
+        // pages over each other, so the shown page is covered with its own picture first.
+        var prepared: NativeTabPush.Prepared?
+        if #available(iOS 26.0, *), !reduceMotion, !tapped { prepared = NativeTabPush.prepare() }
+        let coverFlowBefore = isCoverFlowUp
+        change()
+        guard selectedTab != from else {
+            prepared?.cancel()
+            leavingTab = nil
+            return settle()
+        }
+        if #available(iOS 26.0, *), !reduceMotion {
+            let tabForward = Self.order(of: selectedTab) > Self.order(of: from)
+            // A page under Cover Flow is never shown in landscape: not the one it covered,
+            // nor the one it is coming in over, which the tab view swaps in some frames
+            // before Cover Flow's own push catches up.
+            if let prepared {
+                prepared.run(forward: tabForward, tab: Self.order(of: selectedTab),
+                             hidesOld: coverFlowBefore, hidesNew: isCoverFlowUp)
+            } else { NativeTabPush.push(forward: tabForward) }
+        }
+        withAnimation(reduceMotion ? nil : AppAnimation.PageSlide.animation) { pagerTab = selectedTab }
+        settle()
+
+        func settle() {
+            slideCount += 1
+            let count = slideCount
+            // Well after the push has ended, so nothing still moving reads the reset.
+            DispatchQueue.main.asyncAfter(deadline: .now() + AppAnimation.PageSlide.duration + 0.3) {
+                guard count == slideCount else { return }
+                leavingTab = nil
+                PageSlideDirection.forward = true
+            }
+        }
+    }
+
+    private func applyShortcut(_ shortcut: LandscapeShortcut) {
+        switch shortcut {
+        case .tab(let tab):
+            if tab == .library || selectedTab == tab { popToRoot(tab) }
+            selectedTab = tab
+        case .library(let destination):
+            if destination == .cloud && !account.hasAuthCookie {
+                showLogin = true
+                return
+            }
+            selectedTab = .library
+            libraryPath = [destination]
+        }
     }
 
     private func popToRoot(_ tab: IOSTab) {
@@ -1112,17 +1353,30 @@ public struct IOSMainWindow: View {
                 .background(CodaThemeBackgroundView())
                 .appDestinations()
         }
+        // The title bar goes too; `landscapeBackButton` stands in for its back button.
+        .environment(\.phoneLandscapeChrome, isPhoneLandscape)
     }
 
+    /// Every tab stays mounted. The shown one sits in place and the others wait off to
+    /// the side their bar item lies on, so a switch pushes one out as the next comes in.
     @ViewBuilder
     private func page<Content: View>(
         _ tab: IOSTab,
+        width: CGFloat,
         @ViewBuilder _ content: () -> Content
     ) -> some View {
+        let isShown = pagerTab == tab
+        let side: CGFloat = Self.order(of: tab) < Self.order(of: pagerTab) ? -1 : 1
         content()
-            .opacity(selectedTab == tab ? 1 : 0)
+            // Pages keep their last rows clear of the landscape bar.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isPhoneLandscape { Color.clear.frame(height: LandscapeChromeBar.height) }
+            }
+            .offset(x: isShown ? 0 : side * width)
+            // A tab passing behind the two in motion stays out of sight.
+            .opacity(isShown || leavingTab == tab ? 1 : 0)
             .allowsHitTesting(selectedTab == tab)
-            .zIndex(selectedTab == tab ? 1 : 0)
+            .zIndex(isShown ? 1 : 0)
     }
 
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
@@ -1134,6 +1388,241 @@ public struct IOSMainWindow: View {
     }
 }
 
+/// The native tab view (iOS 26) swaps its pages with no motion. A system push
+/// transition on the view holding the pages slides the next one in over the same
+/// time and curve as everything else, while the floating tab bar stays put.
+/// Used on iOS 26, where the native tab view holds the pages.
+@MainActor
+enum NativeTabPush {
+    /// A tab tapped in the native bar: the swap is still to be drawn, and a system push
+    /// transition on the page container animates it.
+    static func push(forward: Bool) {
+        guard let container = pageContainer() else { return }
+        let transition = CATransition()
+        transition.type = .push
+        transition.subtype = forward ? .fromRight : .fromLeft
+        transition.duration = AppAnimation.PageSlide.duration
+        transition.timingFunction = AppAnimation.PageSlide.timing
+        container.layer.add(transition, forKey: "coda.tabPush")
+    }
+
+    /// A tab chosen from code. The native tab view fades the two pages over each other,
+    /// which no push on top can hide, so this one is done by hand: the shown page's
+    /// picture covers the swap and moves out, the container brings the next page in,
+    /// and the tab view's own fade is dropped.
+    @MainActor
+    final class Prepared {
+        private let controller: UITabBarController
+        private let container: UIView
+        private let picture: UIView?
+
+        init(controller: UITabBarController, container: UIView, picture: UIView?) {
+            self.controller = controller
+            self.container = container
+            self.picture = picture
+        }
+
+        func cancel() { picture?.removeFromSuperview() }
+
+        /// The tab view puts the next page in place only once SwiftUI has built it, some
+        /// frames later. The picture keeps the old page up until then; the push starts
+        /// with the swap, together with Cover Flow, which comes in the same update.
+        func run(forward: Bool, tab index: Int, hidesOld: Bool, hidesNew: Bool) {
+            if hidesOld { picture?.isHidden = true }
+            var waited = 0
+            func check() {
+                let shown = controller.selectedIndex == index
+                    && controller.selectedViewController?.viewIfLoaded?.isDescendant(of: container) == true
+                if shown || waited > 60 { return start(forward: forward, hidesNew: hidesNew) }
+                waited += 1
+                DispatchQueue.main.async(execute: check)
+            }
+            check()
+        }
+
+        private func start(forward: Bool, hidesNew: Bool) {
+            let width = container.bounds.width
+            let side: CGFloat = forward ? 1 : -1
+            let duration = AppAnimation.PageSlide.duration
+            CATransaction.begin()
+            if hidesNew {
+                let hide = CABasicAnimation(keyPath: "opacity")
+                hide.fromValue = 0
+                hide.toValue = 0
+                // Until Cover Flow, a little behind, has covered it.
+                hide.duration = duration + 0.3
+                container.layer.add(hide, forKey: "coda.tabHide")
+            }
+            CATransaction.setCompletionBlock { [picture] in picture?.removeFromSuperview() }
+            let incoming = CABasicAnimation(keyPath: "transform.translation.x")
+            incoming.fromValue = side * width
+            incoming.toValue = 0
+            incoming.isAdditive = true
+            incoming.duration = duration
+            incoming.timingFunction = AppAnimation.PageSlide.timing
+            container.layer.add(incoming, forKey: "coda.tabPush")
+            NativeTabPush.dropFades(in: container, depth: 4)
+            if let picture {
+                let outgoing = CABasicAnimation(keyPath: "transform.translation.x")
+                outgoing.fromValue = 0
+                outgoing.toValue = -side * width
+                outgoing.duration = duration
+                outgoing.timingFunction = AppAnimation.PageSlide.timing
+                outgoing.fillMode = .forwards
+                outgoing.isRemovedOnCompletion = false
+                picture.layer.add(outgoing, forKey: "coda.tabPush")
+            }
+            CATransaction.commit()
+            // The tab view starts its fade as SwiftUI hands it the selection, in this pass
+            // or the next; drop it in both.
+            let container = container
+            DispatchQueue.main.async {
+                NativeTabPush.dropFades(in: container, depth: 4)
+                DispatchQueue.main.async { NativeTabPush.dropFades(in: container, depth: 4) }
+            }
+        }
+    }
+
+    static func prepare() -> Prepared? {
+        guard let (controller, container) = pages(), let host = container.superview else { return nil }
+        let picture = container.snapshotView(afterScreenUpdates: false)
+        if let picture {
+            picture.frame = container.frame
+            picture.isUserInteractionEnabled = false
+            host.insertSubview(picture, aboveSubview: container)
+        }
+        return Prepared(controller: controller, container: container, picture: picture)
+    }
+
+    /// Removes cross-fades only: opacity animations and transitions, not the page's own motion.
+    fileprivate static func dropFades(in view: UIView, depth: Int) {
+        let layer = view.layer
+        for key in layer.animationKeys() ?? [] where !key.hasPrefix("coda.") {
+            guard let animation = layer.animation(forKey: key) else { continue }
+            if animation is CATransition || (animation as? CAPropertyAnimation)?.keyPath == "opacity" {
+                layer.removeAnimation(forKey: key)
+            }
+        }
+        guard depth > 0 else { return }
+        for subview in view.subviews { dropFades(in: subview, depth: depth - 1) }
+    }
+
+    /// The tab bar controller's child holding the pages (`UITransitionView`), beside the
+    /// tab bar's own. Found by layout, not by the shown page: by the time the selection
+    /// reaches SwiftUI the next page is chosen but not yet added, and the swap is still
+    /// to be drawn, which is what the push animates.
+    private static func pageContainer() -> UIView? { pages()?.container }
+
+    private static func pages() -> (controller: UITabBarController, container: UIView)? {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .filter(\.isKeyWindow)
+        for window in windows {
+            guard let controller = tabBarController(in: window.rootViewController) else { continue }
+            let container = controller.view.subviews.first { view in
+                !view.isHidden && view.bounds.size == controller.view.bounds.size
+                    && !controller.tabBar.isDescendant(of: view)
+            }
+            return container.map { (controller, $0) }
+        }
+        return nil
+    }
+
+    private static func tabBarController(in controller: UIViewController?) -> UITabBarController? {
+        guard let controller else { return nil }
+        if let tabs = controller as? UITabBarController { return tabs }
+        for child in controller.children {
+            if let tabs = tabBarController(in: child) { return tabs }
+        }
+        return nil
+    }
+}
+
+/// Holds off auto-lock while `enabled`. Reapplied on activation so nothing
+/// that touched the app-wide flag in between can leave it out of step.
+/// Applies a modifier that depends on whether the player is shown, observing
+/// the flag here rather than in `IOSMainWindow.body` (see its `player`).
+private struct PlayerChromeGate<Gated: ViewModifier>: ViewModifier {
+    @ObservedObject private var chrome = PlayerChromeState.shared
+    let gated: (_ showsNowPlaying: Bool) -> Gated
+
+    func body(content: Content) -> some View {
+        content.modifier(gated(chrome.showNowPlaying))
+    }
+}
+
+/// The player's cover, bound to `PlayerChromeState` here so presenting and
+/// dismissing it re-renders only this modifier, not the window.
+private struct PlayerChromeCover<Cover: View>: ViewModifier {
+    enum Style { case fullScreen, overFullScreen }
+
+    @ObservedObject private var chrome = PlayerChromeState.shared
+    let style: Style
+    let onDismiss: () -> Void
+    @ViewBuilder let cover: (_ isPresented: Binding<Bool>) -> Cover
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch style {
+        case .fullScreen:
+            content.fullScreenCover(isPresented: $chrome.showNowPlaying, onDismiss: onDismiss) {
+                cover($chrome.showNowPlaying)
+            }
+        case .overFullScreen:
+            content.background(
+                OverFullScreenCover(isPresented: $chrome.showNowPlaying, onDismiss: onDismiss) {
+                    cover($chrome.showNowPlaying)
+                }
+            )
+        }
+    }
+}
+
+/// Toasts and the hand-off banner over the window, hidden while the player is up.
+private struct PlayerChromeTopOverlay: ViewModifier {
+    @ObservedObject private var chrome = PlayerChromeState.shared
+    @ObservedObject var toasts: ToastCenter
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) {
+                VStack(spacing: 8) {
+                    if !chrome.showNowPlaying, let toast = toasts.current {
+                        ToastView(toast: toast)
+                            .frame(maxWidth: 460)
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    if !chrome.hasCurrentTrack {
+                        PlaybackHandoffBanner()
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .animation(.spring(duration: 0.35), value: chrome.hasCurrentTrack)
+    }
+}
+
+private struct ScreenAwake: ViewModifier {
+    let enabled: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { apply(enabled) }
+            .onDisappear { apply(false) }
+            .onChange(of: enabled) { apply($0) }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { apply(enabled) }
+            }
+    }
+
+    private func apply(_ awake: Bool) {
+        UIApplication.shared.isIdleTimerDisabled = awake
+    }
+}
+
 private enum NowPlayingTransitionID {
     static let surface = "now-playing-surface"
 }
@@ -1142,34 +1631,228 @@ private enum NowPlayingTransitionID {
 /// the main window is already presenting its full-screen cover on iOS 18+.
 /// Keeping this state here also makes cancellation return to the same player.
 private struct NowPlayingLoginPresenter: ViewModifier {
-    @EnvironmentObject private var account: AccountStore
     @State private var showLogin = false
+    @State private var loginRouter = ActionRouter()
 
     func body(content: Content) -> some View {
         content
-            .environment(\.openLogin, { showLogin = true })
-            .sheet(isPresented: $showLogin) {
-                LoginSheet()
-                    .environmentObject(account)
-            }
+            .environment(\.openLogin, loginRouter.action { showLogin = true })
+            .loginSheet(isPresented: $showLogin)
     }
 }
 
 // MARK: - Mini player bar for iOS
 
 #if compiler(>=6.2)
+/// Shows or hides the system tab bar through its `UITabBarController`, from outside the
+/// `TabView`, so the tabs carry no `.toolbar(_:for: .tabBar)` (see `iOS26TabInterface`).
+/// Also keeps the mini player's glass in step with the bar's (`TabAccessoryGlassSync`).
+@available(iOS 26.0, *)
+private struct NativeTabBarVisibility: UIViewRepresentable {
+    let hidesBar: Bool
+
+    func makeUIView(context: Context) -> Probe { Probe() }
+
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.hidesBar = hidesBar
+        probe.apply()
+    }
+
+    final class Probe: UIView {
+        var hidesBar = false
+        private let glassSync = TabAccessoryGlassSync()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            guard window != nil else { return glassSync.stop() }
+            // At launch this view arrives before the tab bar controller does, so the
+            // sync keeps looking for it by itself.
+            glassSync.start { [weak self] in
+                self?.window?.rootViewController.flatMap(Self.tabBarController)
+            }
+            guard let root = window?.rootViewController,
+                  let tabs = Self.tabBarController(in: root) else { return }
+            if tabs.isTabBarHidden != hidesBar { tabs.setTabBarHidden(hidesBar, animated: false) }
+        }
+
+        private static func tabBarController(in controller: UIViewController) -> UITabBarController? {
+            if let tabs = controller as? UITabBarController { return tabs }
+            for child in controller.children {
+                if let tabs = tabBarController(in: child) { return tabs }
+            }
+            return nil
+        }
+    }
+}
+
+/// The color of the tab bar's own (unselected) titles right now: black, or white
+/// while the bar sits over something dark. The mini player above it uses the same.
+@MainActor
+private final class TabBarInk: ObservableObject {
+    static let shared = TabBarInk()
+    /// Nil until the bar's titles have been found.
+    @Published fileprivate(set) var isLight: Bool?
+
+    var color: Color? { isLight.map { $0 ? .white : .black } }
+}
+
+/// Over dark content iOS gives the container holding both the tab bar and the
+/// accessory a dark style. The bar keeps its own titles out of that until its glass
+/// really is dark; the accessory has no such exception, so its content turned white
+/// beside black titles. This copies the bar's title color to `TabBarInk` for the mini
+/// player's content, and gives the accessory's glass the matching style.
+@available(iOS 26.0, *)
+@MainActor
+private final class TabAccessoryGlassSync {
+    private weak var tabs: UITabBarController?
+    private var locate: (() -> UITabBarController?)?
+    private weak var label: UILabel?
+    private var registration: (any UITraitChangeRegistration)?
+    private var timer: Timer?
+    private var observers: [NSObjectProtocol] = []
+
+    func start(locating locate: @escaping () -> UITabBarController?) {
+        self.locate = locate
+        if observers.isEmpty {
+            let center = NotificationCenter.default
+            observers = [
+                center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.stop() }
+                },
+                center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.resume() }
+                },
+            ]
+        }
+        resume()
+    }
+
+    deinit {
+        timer?.invalidate()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    /// Trait changes report a switch at once. The bar also rebuilds its titles,
+    /// which ends that registration silently, so a slow check finds the new ones.
+    private func resume() {
+        guard locate != nil else { return }
+        refresh()
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            MainActor.assumeIsolated { self.refresh() }
+        }
+        timer.tolerance = 0.1
+        // Common modes: the bar switches while the page is being scrolled.
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func refresh() {
+        // Off screen (turned, or under a full-screen player) the last color stands.
+        if tabs == nil { tabs = locate?() }
+        guard let tabs, !tabs.isTabBarHidden, tabs.tabBar.window != nil else { return }
+        if label.map({ !Self.isPlainTitle($0) }) ?? true {
+            guard let found = Self.plainTitle(in: tabs.tabBar) else { return }
+            if let label, let registration { label.unregisterForTraitChanges(registration) }
+            label = found
+            registration = found.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UILabel, _) in
+                self?.refresh()
+            }
+        }
+        guard let label, let white = Self.gray(of: label) else { return }
+        let isLight = white > 0.5
+        let ink = TabBarInk.shared
+        if ink.isLight != isLight {
+            #if DEBUG
+            RunLog.info(.app, "[玻璃] 标签栏文字灰度 \(white)，样式 \(label.traitCollection.userInterfaceStyle.rawValue)，播放条文字改为\(isLight ? "白" : "黑")，播放条玻璃\(accessoryGlass.map { String(describing: type(of: $0)) } ?? "未找到")")
+            #endif
+            withAnimation(.easeInOut(duration: 0.25)) { ink.isLight = isLight }
+        }
+        let style: UIUserInterfaceStyle = isLight ? .dark : .light
+        if let glass = accessoryGlass, glass.overrideUserInterfaceStyle != style {
+            UIView.animate(withDuration: 0.25, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+                glass.overrideUserInterfaceStyle = style
+            }
+        }
+    }
+
+    /// The accessory's outermost own view, which its glass sits in: the last one
+    /// on the way up that does not hold the tab bar as well.
+    private var accessoryGlass: UIView? {
+        guard let tabs, let content = tabs.bottomAccessory?.contentView, content.window != nil else { return nil }
+        var view = content
+        while let parent = view.superview, parent !== tabs.view, !tabs.tabBar.isDescendant(of: parent) {
+            view = parent
+        }
+        // Reached the window without meeting the tab bar: not a hierarchy we know.
+        return view is UIWindow ? nil : view
+    }
+
+    private static func plainTitle(in view: UIView) -> UILabel? {
+        for child in view.subviews where !child.isHidden {
+            if let label = child as? UILabel, isPlainTitle(label) { return label }
+            if let label = plainTitle(in: child) { return label }
+        }
+        return nil
+    }
+
+    private static func isPlainTitle(_ label: UILabel) -> Bool {
+        label.window != nil && !label.isHidden && label.text?.isEmpty == false && gray(of: label) != nil
+    }
+
+    /// How light the title is drawn, or nil for the selected one in the accent color.
+    private static func gray(of label: UILabel) -> CGFloat? {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        guard let color = label.textColor?.resolvedColor(with: label.traitCollection),
+              color.getRed(&red, green: &green, blue: &blue, alpha: &alpha),
+              max(red, green, blue) - min(red, green, blue) < 0.12 else { return nil }
+        return (red + green + blue) / 3
+    }
+}
+
 @available(iOS 26.0, *)
 private struct MiniPlayerAccessoryModifier: ViewModifier {
     let transitionNamespace: Namespace.ID
-    let colorScheme: ColorScheme
+    /// Off while the phone is turned: `LandscapeChromeBar` carries the mini player.
+    let isEnabled: Bool
 
     /// Always attached so the TabView keeps its identity: adding the
     /// accessory later would rebuild every tab on first playback.
+    ///
+    /// Nothing here may change when the player opens or closes: a different
+    /// accessory value makes SwiftUI hand UIKit a fresh, still empty accessory
+    /// view in that update, and the zoom, finding no source in it, grows out
+    /// of the middle of the screen. The same happens when any tab's root view
+    /// differs on each body pass (see `SettingsDestinationRouting` in LibraryView.swift).
+    ///
+    /// As in MeloX, a turned phone has no accessory content at all on iOS 26.0,
+    /// which has no `isEnabled:`; otherwise its zoom source would share its ID
+    /// with `LandscapeChromeBar`'s while out of sight.
     func body(content: Content) -> some View {
-        content.tabViewBottomAccessory {
-            IOSMiniPlayerAccessory(transitionNamespace: transitionNamespace)
-                .environment(\.colorScheme, colorScheme)
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: isEnabled) { accessory }
+        } else {
+            content.tabViewBottomAccessory {
+                if isEnabled { accessory }
+            }
         }
+    }
+
+    /// No `colorScheme` override: the content takes the tab bar's title color, which
+    /// Liquid Glass switches to stay legible over what scrolls beneath (white over
+    /// a dark artist hero, black otherwise); see `TabAccessoryGlassSync`.
+    private var accessory: some View {
+        IOSMiniPlayerAccessory(transitionNamespace: transitionNamespace)
     }
 }
 
@@ -1177,9 +1860,10 @@ private struct MiniPlayerAccessoryModifier: ViewModifier {
 private struct IOSMiniPlayerAccessory: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     let transitionNamespace: Namespace.ID
+    @ObservedObject private var ink = TabBarInk.shared
 
     var body: some View {
-        IOSMiniPlayerBar(presentation: presentation)
+        IOSMiniPlayerBar(presentation: presentation, ink: ink.color)
             .nowPlayingTransitionSource(in: transitionNamespace)
     }
 

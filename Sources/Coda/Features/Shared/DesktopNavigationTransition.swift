@@ -28,6 +28,13 @@ struct DesktopNavigationTransition<Content: View>: NSViewRepresentable {
         return view
     }
 
+    /// A full-window surface takes the proposed size. The default asks AppKit
+    /// for the view's fitting size, which builds a temporary constraint engine
+    /// over every hosted view.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NavigationHost, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func updateNSView(_ view: NavigationHost, context: Context) {
         let previous = context.coordinator
         let sectionChanged = previous.selection != selection

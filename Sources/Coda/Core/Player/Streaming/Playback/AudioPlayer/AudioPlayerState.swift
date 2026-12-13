@@ -1,4 +1,3 @@
-#if os(iOS) || CODA_STREAMING_TESTS
 //
 //  Created by Dimitrios Chatzieleftheriou on 02/06/2020.
 //  Copyright © 2020 Decimal. All rights reserved.
@@ -86,17 +85,17 @@ public enum AudioPlayerError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case let .streamParseBytesFailure(status):
-            return "Couldn't parse the bytes from the stream. Status: \(status)"
+            return String(localized: "音频数据无法解析（\(String(describing: status))）")
         case let .audioSystemError(error):
             return error.errorDescription
         case .codecError:
-            return "Codec error while parsing data packets"
+            return String(localized: "音频解码失败")
         case .dataNotFound:
-            return "No data supplied from network stream"
+            return String(localized: "音频服务器没有返回数据")
         case let .networkError(error):
             return error.localizedDescription
         case .other:
-            return "Audio Player error"
+            return String(localized: "播放器内部错误")
         }
     }
 }
@@ -110,14 +109,13 @@ public enum AudioSystemError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .engineFailure: return "Audio engine couldn't start"
-        case .playerNotFound: return "Player not found"
-        case .playerStartError: return "Player couldn't start"
+        case .engineFailure: return String(localized: "音频引擎无法启动")
+        case .playerNotFound: return String(localized: "音频输出不可用")
+        case .playerStartError: return String(localized: "音频输出无法启动")
         case let .fileStreamError(error):
-            return "Audio file stream error'd: \(error)"
+            return String(localized: "音频格式无法识别（\(String(describing: error))）")
         case let .converterError(error):
-            return "Audio converter error'd: \(error)"
+            return String(localized: "音频转换失败（\(String(describing: error))）")
         }
     }
 }
-#endif

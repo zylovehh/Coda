@@ -10,10 +10,8 @@ final class StorageSpaceModel: ObservableObject {
     private let reader: StorageUsageReader
     private let audio: OfflineStore
     private let images: ImageCache
-    private let accountScope: @MainActor () -> String?
 
-    init(reader: StorageUsageReader? = nil, audio: OfflineStore = .shared, images: ImageCache = .shared,
-         accountScope: @escaping @MainActor () -> String? = { AccountStore.shared.offlineScope }) {
+    init(reader: StorageUsageReader? = nil, audio: OfflineStore = .shared, images: ImageCache = .shared) {
         self.audio = audio
         self.images = images
         let musicCaches = Self.musicCacheDirectories
@@ -22,17 +20,12 @@ final class StorageSpaceModel: ObservableObject {
             imageDirectory: images.directory, musicCacheDirectories: musicCaches,
             downloadDirectory: audio.directory.appendingPathComponent("downloads"),
             volumeURL: CodaPaths.applicationSupport, appDataLocations: Self.appDataLocations)
-        self.accountScope = accountScope
     }
 
     /// The song cache the player on this platform actually writes to.
     static var musicCacheDirectories: [URL] {
         // Decrypted Qishui songs are played from the temporary folder.
-        #if os(macOS)
-        [CodaDirectories.caches("Audio"), QishuiAudio.directory]
-        #else
-        [AudioCache.shared.directory, QishuiAudio.directory]
-        #endif
+        [AudioCache.shared.directory, ContentDecryption.qishuiDirectory]
     }
 
     /// Where each kind of app data lives. Paths not listed count as `.other`.
@@ -83,9 +76,10 @@ final class StorageSpaceModel: ObservableObject {
         let urls = Self.appDataLocations.filter { $0.kind == kind }.map(\.url)
         let keepAfter: Date? = kind == .temporary ? Date().addingTimeInterval(-Self.inUseWindow) : nil
         let failed = await Task.detached(priority: .userInitiated) {
-            Self.remove(urls, keepingModifiedAfter: keepAfter, sparing: kind == .temporary ? [QishuiAudio.directory] : [])
+            Self.remove(urls, keepingModifiedAfter: keepAfter, sparing: kind == .temporary ? [ContentDecryption.qishuiDirectory] : [])
         }.value
         message = failed ? String(localized: "部分数据未能删除") : String(localized: "已删除\(kind.title)")
+        RunLog.write(failed ? .warning : .info, .storage, failed ? "删除\(kind.title)：部分数据未能删除" : "已删除\(kind.title)")
         await reload(clearMessage: false)
     }
 
@@ -129,10 +123,10 @@ final class StorageSpaceModel: ObservableObject {
         defer { isLoading = false }
         do {
             let files = try await audio.storageFiles()
-            snapshot = await reader.read(audioFiles: files, accountScope: accountScope())
+            snapshot = await reader.read(audioFiles: files)
         } catch {
             // Image usage remains useful when the audio index cannot be read.
-            var result = await reader.read(audioFiles: [], accountScope: accountScope())
+            var result = await reader.read(audioFiles: [])
             result.partial = true
             result.unavailableCategories = [.musicCache, .downloads, .appData]
             snapshot = result
@@ -152,20 +146,20 @@ final class StorageSpaceModel: ObservableObject {
                 try await images.clear()
                 message = String(localized: "图片缓存已清除")
             case .musicCache:
-                #if os(macOS)
-                await EngineAudioCache.shared.removeAll()
-                #else
                 try await AudioCache.shared.clear()
-                #endif
                 let cutoff = Date().addingTimeInterval(-Self.inUseWindow)
                 _ = await Task.detached(priority: .userInitiated) {
-                    Self.remove([QishuiAudio.directory], keepingModifiedAfter: cutoff)
+                    Self.remove([ContentDecryption.qishuiDirectory], keepingModifiedAfter: cutoff)
                 }.value
                 await DownloadManager.shared.refreshCachedTracks()
                 message = String(localized: "歌曲缓存已清除")
             default: return
             }
-        } catch { message = String(localized: "缓存清除失败") }
+            RunLog.info(.storage, message ?? "已清除缓存")
+        } catch {
+            message = String(localized: "缓存清除失败")
+            RunLog.error(.storage, "清除缓存失败：\(RunLog.describe(error))")
+        }
         await reload(clearMessage: false)
     }
 }

@@ -239,18 +239,26 @@ private struct RubyTextLayout: Layout {
         box = AttributedBox(attributed)
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+    func makeCache(subviews: Subviews) -> [CGFloat: CGSize] { [:] }
+    func updateCache(_ cache: inout [CGFloat: CGSize], subviews: Subviews) { cache = [:] }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGFloat: CGSize]) -> CGSize {
         // No width offered means the caller wants the natural one — under
         // `fixedSize` the line must not stretch to some arbitrary default.
-        guard let proposed = proposal.width, proposed.isFinite, proposed > 0 else {
-            let fitted = RubyAttributedString.fittedSize(box.string, width: .greatestFiniteMagnitude)
-            return CGSize(width: ceil(fitted.width), height: ceil(fitted.height))
+        let proposed = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let width = proposed ?? .greatestFiniteMagnitude
+        // Layout asks several times per pass; typeset each width only once.
+        let fitted: CGSize
+        if let cached = cache[width] {
+            fitted = cached
+        } else {
+            fitted = RubyAttributedString.fittedSize(box.string, width: width)
+            cache[width] = fitted
         }
-        let fitted = RubyAttributedString.fittedSize(box.string, width: proposed)
-        return CGSize(width: proposed, height: ceil(fitted.height))
+        return CGSize(width: proposed ?? ceil(fitted.width), height: ceil(fitted.height))
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGFloat: CGSize]) {
         for subview in subviews {
             subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
         }

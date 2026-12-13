@@ -71,43 +71,106 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
     }
 }
 
-/// Time-based onset envelopes: a sustained note settles instead
-/// of holding the background at peak expansion. Silence never invents a beat.
+/// Per-band response for the background's lenses.
+///
+/// Each band passes through two one-pole stages: an envelope that rises faster
+/// than it falls, then a symmetric low-pass. The cascade gives an S-shaped
+/// response with no single-frame jump, so a spot swells and settles within a
+/// beat instead of snapping to it. Kick and melodic onsets add the original
+/// design's accents at reduced strength, eased over a few frames; the flow
+/// clock follows the slow overall energy and only briefly, slightly, a kick.
 struct FluidBackgroundMotion {
-    private(set) var time: Double = 0
-    private(set) var pulse: Double = 0
-    private(set) var energy: Double = 0
-    private(set) var melody: Double = 0
-    private(set) var melodyPulse: Double = 0
-    private(set) var detail: Double = 0
+    static let bandCount = AudioSpectrum.backgroundBandCount
 
-    mutating func advance(delta: Double, bass: Double, lowerMid: Double, mid: Double = 0, high: Double = 0,
-                          bassOnset: Double = 0, melodyOnset: Double = 0) {
+    private(set) var time: Double = 0
+    /// Smoothed spot levels, `0...1`, one per background band.
+    private(set) var bands = [Double](repeating: 0, count: bandCount)
+    /// Slow average across all bands, for a barely perceptible overall breath.
+    private(set) var energy: Double = 0
+    private var envelopes = [Double](repeating: 0, count: bandCount)
+    /// Kick and melodic-note accents carried over from the original design at
+    /// reduced strength. Each eases toward its onset envelope over a few frames
+    /// instead of taking the peak in one.
+    private(set) var pulse: Double = 0
+    private(set) var melodyPulse: Double = 0
+    /// Sustained melodic level and treble, smoothed.
+    private(set) var melody: Double = 0
+    private(set) var detail: Double = 0
+    private var pulseTarget: Double = 0
+    private var melodyPulseTarget: Double = 0
+
+    /// Kick and bass breathe slowest; air is quickest but drawn smallest.
+    private static let rise: [Double] = [0.06, 0.06, 0.07, 0.07, 0.05, 0.05]
+    private static let fall: [Double] = [0.32, 0.30, 0.34, 0.34, 0.26, 0.22]
+    private static let settle: [Double] = [0.07, 0.07, 0.08, 0.08, 0.06, 0.06]
+    /// Base pace of the flow, relative to the original artwork-flow design.
+    static let flowRate = 1.47
+    /// How much the full overall energy speeds the flow up.
+    private static let flowBoost = 0.55
+    /// How much a kick briefly speeds the flow up.
+    private static let pulseBoost = 0.16
+    /// Time for an accent to ease toward a new onset peak.
+    private static let accentRise = 0.05
+    /// The adaptive spectrum window keeps every band moving across `0...1`;
+    /// the bottom of that range is a band idling, and must not shimmer.
+    private static let floor = 0.12
+
+    /// True once every spot has come to rest, so a paused player can stop drawing.
+    var isAtRest: Bool {
+        energy < 0.001 && pulse < 0.001 && melodyPulse < 0.001 && melody < 0.001 && detail < 0.001
+            && bands.allSatisfy { $0 < 0.001 }
+    }
+
+    /// - Parameters:
+    ///   - levels: Raw band levels; missing or invalid entries count as silence.
+    ///   - bassOnset: Kick onset strength from the audio thread, `0...1`.
+    ///   - melodyOnset: Melodic onset strength from the audio thread, `0...1`.
+    ///   - flowing: False while paused: the spots settle but the flow holds its place.
+    mutating func advance(delta: Double, levels: [Double], bassOnset: Double = 0, melodyOnset: Double = 0,
+                          flowing: Bool = true) {
         guard delta.isFinite else { return }
         let dt = min(max(delta, 0), 0.1)
         guard dt > 0 else { return }
-        let bass = bass.isFinite ? min(max(bass, 0), 1) : 0
-        let lowerMid = lowerMid.isFinite ? min(max(lowerMid, 0), 1) : 0
-        let mid = mid.isFinite ? min(max(mid, 0), 1) : 0
-        let high = high.isFinite ? min(max(high, 0), 1) : 0
-        let bassOnset = bassOnset.isFinite ? min(max(bassOnset, 0), 1) : 0
-        let melodyOnset = melodyOnset.isFinite ? min(max(melodyOnset, 0), 1) : 0
-        // Audio-thread spectral onsets survive between display frames.
-        pulse = max(bassOnset, pulse * exp(-dt / 0.23))
-        melodyPulse = max(melodyOnset, melodyPulse * exp(-dt / 0.28))
-        let melodicSample = lowerMid * 0.35 + mid * 0.65
+        func unit(_ value: Double) -> Double { value.isFinite ? min(max(value, 0), 1) : 0 }
+        func level(_ i: Int) -> Double { i < levels.count ? unit(levels[i]) : 0 }
+        // Onset envelopes as in the original design, then eased so a kick
+        // swells over two or three frames rather than landing in one.
+        pulseTarget = max(unit(bassOnset), pulseTarget * exp(-dt / 0.23))
+        melodyPulseTarget = max(unit(melodyOnset), melodyPulseTarget * exp(-dt / 0.28))
+        pulse += (pulseTarget - pulse) * (1 - exp(-dt / (pulseTarget > pulse ? Self.accentRise : 0.08)))
+        melodyPulse += (melodyPulseTarget - melodyPulse)
+            * (1 - exp(-dt / (melodyPulseTarget > melodyPulse ? Self.accentRise : 0.08)))
+        let melodicSample = level(2) * 0.35 + level(3) * 0.65
         melody += (melodicSample - melody) * (1 - exp(-dt / (melodicSample > melody ? 0.22 : 0.65)))
-        detail += (high - detail) * (1 - exp(-dt / (high > detail ? 0.18 : 0.40)))
-        let overall = bass * 0.55 + lowerMid * 0.20 + mid * 0.20 + high * 0.05
-        energy += (overall - energy) * (1 - exp(-dt / (overall > energy ? 0.06 : 0.24)))
-        time += dt * (1 + energy * 0.20 + pulse * 0.25)
+        let treble = (level(4) + level(5)) * 0.5
+        detail += (treble - detail) * (1 - exp(-dt / (treble > detail ? 0.18 : 0.40)))
+        if flowing {
+            time += dt * Self.flowRate * (1 + energy * Self.flowBoost + pulse * Self.pulseBoost)
+        }
+        var total = 0.0
+        for i in 0..<Self.bandCount {
+            let raw = i < levels.count && levels[i].isFinite ? min(max(levels[i], 0), 1) : 0
+            let target = max(0, raw - Self.floor) / (1 - Self.floor)
+            let envelope = envelopes[i]
+            let constant = target > envelope ? Self.rise[i] : Self.fall[i]
+            envelopes[i] = envelope + (target - envelope) * (1 - exp(-dt / constant))
+            bands[i] += (envelopes[i] - bands[i]) * (1 - exp(-dt / Self.settle[i]))
+            total += bands[i]
+        }
+        let overall = total / Double(Self.bandCount)
+        energy += (overall - energy) * (1 - exp(-dt / 0.8))
     }
 
+    /// Drops every spot to rest at once (Reduce Motion). The flow keeps its place.
     mutating func silence() {
-        pulse = 0
+        bands = [Double](repeating: 0, count: Self.bandCount)
+        envelopes = bands
         energy = 0
-        melody = 0
+        pulse = 0
         melodyPulse = 0
+        pulseTarget = 0
+        melodyPulseTarget = 0
+        melody = 0
         detail = 0
     }
 }
@@ -127,17 +190,39 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: 3)
     private static let logger = Logger(subsystem: "wow.caicai.coda", category: "ArtworkFlow")
 
+    /// Mirrors the MSL `Uniforms`; both sides align the SIMD4 fields to 16 bytes.
     struct Uniforms {
         var size: SIMD2<Float>
         var time: Float
-        var pulse: Float
-        var energy: Float
         var darkness: Float
         var blend: Float
         var contrast: Float
+        var energy: Float = 0
+        var pulse: Float = 0
+        /// Spot levels for background bands 0–3 and 4–5 (`z`/`w` unused).
+        var bandsLow: SIMD4<Float> = .zero
+        var bandsHigh: SIMD4<Float> = .zero
+        var melodyPulse: Float = 0
         var melody: Float = 0
         var detail: Float = 0
-        var melodyPulse: Float = 0
+
+        init(size: SIMD2<Float>, time: Float, darkness: Float, blend: Float, contrast: Float,
+             energy: Float = 0, bands: [Float] = [], pulse: Float = 0, melodyPulse: Float = 0,
+             melody: Float = 0, detail: Float = 0) {
+            self.size = size
+            self.time = time
+            self.darkness = darkness
+            self.blend = blend
+            self.contrast = contrast
+            self.energy = energy
+            self.pulse = pulse
+            self.melodyPulse = melodyPulse
+            self.melody = melody
+            self.detail = detail
+            func band(_ i: Int) -> Float { i < bands.count ? bands[i] : 0 }
+            bandsLow = SIMD4(band(0), band(1), band(2), band(3))
+            bandsHigh = SIMD4(band(4), band(5), 0, 0)
+        }
     }
 
     private init() {
@@ -203,8 +288,9 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
     struct Vertex { float4 position [[position]]; float2 uv; };
     struct Uniforms {
         float2 size;
-        float time, pulse, energy, darkness, blend, contrast;
-        float melody, detail, melodyPulse;
+        float time, darkness, blend, contrast, energy, pulse;
+        float4 bandsLow, bandsHigh;
+        float melodyPulse, melody, detail;
     };
     vertex Vertex artworkFlowVertex(uint id [[vertex_id]]) {
         float2 p = float2((id << 1) & 2, id & 2);
@@ -214,12 +300,19 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         float s = sin(angle), c = cos(angle);
         return float2(c * p.x + s * p.y, c * p.y - s * p.x);
     }
+    // The kick and bass, already eased by the motion model, give the whole
+    // picture a swell. It rises over a beat, never in a single frame.
+    float lowSwell(constant Uniforms &u) {
+        return u.bandsLow.x * 0.6 + u.bandsLow.y * 0.4;
+    }
+    /// The colours come only from here: the original design's free-rotating
+    /// cover layers. Bands never tint or lighten them, they only bend them.
     float3 coverLayers(texture2d<float> image, float2 uv, constant Uniforms &u) {
         constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
         float2 point = (uv - 0.5) * u.size;
         float side = max(u.size.x, u.size.y);
         float t = u.time;
-        float zoom = 1.0 + u.pulse * 0.16 + u.energy * 0.025 + u.melodyPulse * 0.07;
+        float zoom = 1.0 + u.energy * 0.02 + lowSwell(u) * 0.053 + u.pulse * 0.06 + u.melodyPulse * 0.03;
         // Independent, slow rotations reveal several regions of the same cover.
         // The diagonal-sized base never exposes a corner in either orientation.
         float2 base = rotatePoint(point, t * 0.065) / (length(u.size) * zoom) + 0.5;
@@ -227,7 +320,7 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         for (uint i = 1; i < 3; ++i) {
             float angle = i == 1 ? -t * 0.085 + 1.7 : t * 0.055 + 3.8;
             float2 offset = i == 1 ? float2(-0.36, -0.27) : float2(0.32, 0.30);
-            offset += float2(sin(t * 0.09 + i), cos(t * 0.07 + i)) * (0.12 + u.melody * 0.06);
+            offset += float2(sin(t * 0.09 + i), cos(t * 0.07 + i)) * (0.12 + u.melody * 0.045);
             float2 sampleUV = rotatePoint(point / (side * zoom) - offset, angle) + 0.5;
             float edge = min(min(sampleUV.x, sampleUV.y), min(1.0 - sampleUV.x, 1.0 - sampleUV.y));
             float alpha = smoothstep(0.0, 0.24, edge) * 0.78;
@@ -235,7 +328,52 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         }
         return color;
     }
-    float3 artworkComposition(texture2d<float> image, float2 screenUV, float2 flowUV, constant Uniforms &u) {
+    // One soft lens per background band. Low bands are large and near the
+    // bottom, high bands small and near the top. A band moves its region purely
+    // through shape: the artwork under it magnifies, twists and stretches along
+    // an ellipse while the lens drifts outward. With every band at rest the
+    // picture is exactly the original artwork flow.
+    constant float2 spotHome[6] = {
+        float2(0.24, 0.82), float2(0.78, 0.76), float2(0.30, 0.48),
+        float2(0.72, 0.42), float2(0.46, 0.20), float2(0.82, 0.14)
+    };
+    constant float spotRadius[6] = { 0.60, 0.54, 0.46, 0.42, 0.37, 0.32 };
+    /// How strongly each band magnifies the artwork under its lens.
+    constant float spotLens[6] = { 0.413, 0.387, 0.333, 0.32, 0.307, 0.307 };
+    /// How far each band twists it, in radians, alternating direction.
+    constant float spotTwist[6] = { 0.336, -0.304, 0.288, -0.288, 0.304, -0.32 };
+    float spotLevel(uint i, constant Uniforms &u) {
+        return i < 4 ? u.bandsLow[i] : u.bandsHigh[i - 4];
+    }
+    float2 spotCenter(uint i, float level, constant Uniforms &u) {
+        float phase = float(i) * 1.7;
+        float2 outward = normalize(spotHome[i] - 0.5);
+        return spotHome[i] + float2(sin(u.time * 0.07 + phase), cos(u.time * 0.06 + phase * 1.3)) * 0.07
+            + outward * level * 0.12;
+    }
+    float2 spotLensUV(float2 screenUV, constant Uniforms &u) {
+        float2 aspect = u.size / min(u.size.x, u.size.y);
+        float2 shift = float2(0.0);
+        float pull = 0.0;
+        for (uint i = 0; i < 6; ++i) {
+            float level = spotLevel(i, u);
+            if (level < 0.001) continue;
+            float2 delta = (screenUV - spotCenter(i, level, u)) * aspect;
+            // Stretched along a slowly turning axis: a loud band bends an ellipse.
+            float2 local = rotatePoint(delta, u.time * 0.05 + float(i) * 1.1);
+            local *= float2(1.0 / (1.0 + level * 0.60), 1.0 + level * 0.20);
+            float radius = spotRadius[i] * (0.9 + level * 0.15);
+            float falloff = exp(-dot(local, local) / (radius * radius)) * level;
+            float2 twisted = rotatePoint(delta, spotTwist[i] * falloff);
+            float weight = falloff * spotLens[i];
+            shift += (twisted * (1.0 - weight) - delta) / aspect;
+            pull += weight;
+        }
+        // Where loud lenses overlap, cap the combined pull so the artwork never
+        // folds over itself; it only magnifies harder.
+        return screenUV + shift * min(1.0, 0.44 / max(pull, 0.001));
+    }
+    float3 artworkComposition(texture2d<float> image, float2 lensUV, float2 flowUV, constant Uniforms &u) {
         constexpr sampler sampling(coord::normalized, address::clamp_to_edge, filter::linear);
         float3 flow = coverLayers(image, flowUV, u);
         // Drift and tilt the softened cover without warping its large shapes.
@@ -247,8 +385,8 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         float t = u.time;
         float2 drift = float2(sin(t * 0.27) * 0.085, sin(t * 0.21) * 0.055) * shortSide;
         float tilt = sin(t * 0.19) * 0.11;
-        float breathing = 1.0 + u.pulse * 0.055;
-        float2 point = (screenUV - center) * u.size - drift;
+        float breathing = 1.0 + u.energy * 0.013 + lowSwell(u) * 0.06 + u.pulse * 0.027;
+        float2 point = (lensUV - center) * u.size - drift;
         float2 motifUV = rotatePoint(point, tilt) / (motifSize * breathing) + 0.5;
         // Feather the cover into the moving colors so its rectangular edge disappears.
         float2 margin = min(motifUV, 1.0 - motifUV);
@@ -258,22 +396,27 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
     fragment float4 artworkFlowFragment(Vertex v [[stage_in]],
         constant Uniforms &u [[buffer(0)]], texture2d<float> current [[texture(0)]],
         texture2d<float> previous [[texture(1)]]) {
-        float2 uv = v.uv;
+        // The band lenses bend both the flowing layers and the motif. Shading
+        // below keeps using the unbent screen position, so it never pumps.
+        float2 lensUV = spotLensUV(v.uv, u);
+        float2 uv = lensUV;
         float2 p = uv - 0.5;
         float t = u.time;
-        // A continuous warp stretches the cover into broad folds. The kick
-        // briefly increases the fold, then decays without a white flash.
-        float fold = 0.065 + u.energy * 0.025 + u.pulse * 0.10 + u.melody * 0.06 + u.melodyPulse * 0.045;
-        // Treble adds a small local drift, never whole-surface expansion or flashing.
-        uv += float2(sin(p.y * 7.0 + t * 0.31), cos(p.x * 6.0 - t * 0.27))
-            * (u.detail * 0.008);
+        // A continuous warp stretches the cover into broad folds at a steady
+        // pace; the slow overall energy and the eased low end deepen it.
+        // Kicks and melodic notes fold at about 60% of the original accents'
+        // strength, eased by the motion model.
+        float fold = 0.065 + u.energy * 0.02 + lowSwell(u) * 0.08
+            + u.pulse * 0.06 + u.melody * 0.04 + u.melodyPulse * 0.028;
+        // Treble adds a small local ripple, never whole-surface expansion.
+        uv += float2(sin(p.y * 7.0 + t * 0.31), cos(p.x * 6.0 - t * 0.27)) * (u.detail * 0.008);
         uv += float2(sin(p.y * 4.8 + t * 0.13), cos(p.x * 4.1 - t * 0.11)) * fold;
-        uv = rotatePoint(uv - 0.5, sin(t * 0.10) * 0.13 + u.pulse * 0.065) * 0.84 + 0.5;
+        uv = rotatePoint(uv - 0.5, sin(t * 0.10) * 0.13 + u.pulse * 0.04) * 0.84 + 0.5;
         float3 color;
-        if (u.blend >= 0.999) color = artworkComposition(current, v.uv, uv, u);
-        else if (u.blend <= 0.001) color = artworkComposition(previous, v.uv, uv, u);
-        else color = mix(artworkComposition(previous, v.uv, uv, u),
-                         artworkComposition(current, v.uv, uv, u), u.blend);
+        if (u.blend >= 0.999) color = artworkComposition(current, lensUV, uv, u);
+        else if (u.blend <= 0.001) color = artworkComposition(previous, lensUV, uv, u);
+        else color = mix(artworkComposition(previous, lensUV, uv, u),
+                         artworkComposition(current, lensUV, uv, u), u.blend);
         float luminance = dot(color, float3(0.299, 0.587, 0.114));
         color = clamp(luminance + (color - luminance) * 1.65, 0.0, 1.0);
         // The system appearance controls brightness, keeping the cover's hue.
@@ -289,7 +432,7 @@ final class ArtworkFlowRenderer: @unchecked Sendable {
         float lightBottomShade = smoothstep(0.55, 1.0, v.uv.y) * 0.05;
         float darkBottomShade = smoothstep(0.15, 1.0, v.uv.y) * 0.14;
         float bottomShade = mix(lightBottomShade, darkBottomShade, u.darkness);
-        float edgeShade = smoothstep(0.28, 0.75, length(p)) * (0.10 * u.darkness);
+        float edgeShade = smoothstep(0.28, 0.75, length(v.uv - 0.5)) * (0.10 * u.darkness);
         color *= 1.0 - bottomShade - edgeShade - u.contrast * 0.10;
         // Break up 8-bit output bands after all grading/shading. Screen-space
         // noise stays fixed when paused/reduced-motion and never flickers with time.
@@ -425,12 +568,18 @@ final class FluidBackgroundNativeView: PlatformView {
     private let target = FluidBackgroundLinkTarget()
     private var initialization: Task<Void, Never>?
     private var pendingArtwork: (image: CGImage, id: ObjectIdentifier, key: String?)?
-    private var link: CADisplayLink?
+    private var link: CADisplayLink? {
+        didSet {
+            if let oldValue, oldValue !== link { FrameMeter.forget(oldValue) }
+            RenderActivity.change("动态背景", from: oldValue != nil, to: link != nil)
+        }
+    }
     private var lastTime: CFTimeInterval?
     private var running = false
     private var needsFrame = false
     private var reducedMotion = false
     private var motion = FluidBackgroundMotion()
+    private var bandScratch = [Double](repeating: 0, count: FluidBackgroundMotion.bandCount)
     private var artworkID: ObjectIdentifier?
     private var preparation: Task<Void, Never>?
     private var current: MTLTexture?
@@ -485,6 +634,7 @@ final class FluidBackgroundNativeView: PlatformView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     deinit {
         NotificationCenter.default.removeObserver(self)
+        if link != nil { RenderActivity.change("动态背景", from: true, to: false) }
         link?.invalidate()
         initialization?.cancel()
         preparation?.cancel()
@@ -530,8 +680,7 @@ final class FluidBackgroundNativeView: PlatformView {
                 else { pendingArtwork = (image, id, artworkKey) }
             }
         }
-        if !running { motion.silence() }
-        if reduceMotion { previous = nil; transitionStart = nil }
+        if reduceMotion { motion.silence(); previous = nil; transitionStart = nil }
         updateLink()
         if redraw { drawFrame() }
     }
@@ -594,7 +743,8 @@ final class FluidBackgroundNativeView: PlatformView {
         }
         #endif
         guard window != nil, surface != nil, current != nil,
-              running || needsFrame || previous != nil || abs(dark - targetDark) > 0.001 else {
+              running || needsFrame || previous != nil || abs(dark - targetDark) > 0.001
+                || (!reducedMotion && !motion.isAtRest) else {
             link?.invalidate()
             link = nil
             lastTime = nil
@@ -603,6 +753,7 @@ final class FluidBackgroundNativeView: PlatformView {
         guard link == nil else { return }
         #if os(macOS)
         let display = displayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
+        display.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         #else
         let display = CADisplayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
         display.preferredFramesPerSecond = 30
@@ -612,23 +763,23 @@ final class FluidBackgroundNativeView: PlatformView {
     }
 
     fileprivate func step(_ display: CADisplayLink) {
+        FrameMeter.record("动态背景", link: display)
         let now = CACurrentMediaTime()
         guard let lastTime else { self.lastTime = now; return }
         guard now - lastTime >= 1.0 / 32 else { return }
         let delta = min(now - lastTime, 0.1)
         self.lastTime = now
         dark += (targetDark - dark) * Float(1 - exp(-delta / 0.25))
-        if running {
-            let spectrum = AudioSpectrum.shared
-            let live = spectrum.tapState == .tapped && spectrum.isLive
-            let onsets = spectrum.takeOnsets()
-            motion.advance(delta: delta, bass: live ? Double(spectrum.level(at: 0)) : 0,
-                           lowerMid: live ? Double(spectrum.level(at: 1)) : 0,
-                           mid: live ? Double(spectrum.level(at: 2)) : 0,
-                           high: live ? Double(spectrum.level(at: 3)) : 0,
-                           bassOnset: live ? Double(onsets.bass) : 0,
-                           melodyOnset: live ? Double(onsets.melody) : 0)
+        let spectrum = AudioSpectrum.shared
+        let live = running && spectrum.tapState == .tapped && spectrum.isLive
+        let onsets = spectrum.takeOnsets()
+        // Fixed-size scratch: this runs every frame on the main thread.
+        for i in 0..<FluidBackgroundMotion.bandCount {
+            bandScratch[i] = live ? Double(spectrum.backgroundLevel(at: i)) : 0
         }
+        // Paused: the spots settle down instead of snapping off, and the flow holds still.
+        motion.advance(delta: delta, levels: bandScratch, bassOnset: live ? Double(onsets.bass) : 0,
+                       melodyOnset: live ? Double(onsets.melody) : 0, flowing: running)
         drawFrame()
         updateLink()
     }
@@ -641,9 +792,10 @@ final class FluidBackgroundNativeView: PlatformView {
               bounds.width > 0, bounds.height > 0 else { return }
         let blend = transitionStart.map { min(1, max(0, (CACurrentMediaTime() - $0) / 0.6)) } ?? 1
         let uniforms = ArtworkFlowRenderer.Uniforms(size: SIMD2(Float(bounds.width), Float(bounds.height)),
-            time: Float(motion.time), pulse: Float(motion.pulse), energy: Float(motion.energy),
-            darkness: dark, blend: Float(blend * blend * (3 - 2 * blend)), contrast: increasedContrast ? 1 : 0,
-            melody: Float(motion.melody), detail: Float(motion.detail), melodyPulse: Float(motion.melodyPulse))
+            time: Float(motion.time), darkness: dark, blend: Float(blend * blend * (3 - 2 * blend)),
+            contrast: increasedContrast ? 1 : 0, energy: Float(motion.energy),
+            bands: motion.bands.map(Float.init), pulse: Float(motion.pulse),
+            melodyPulse: Float(motion.melodyPulse), melody: Float(motion.melody), detail: Float(motion.detail))
         let previous = previous
         // CAMetalLayer must be visible before nextDrawable, but no Metal wait
         // or command encoding is allowed to hold up the entrance/exit animation.

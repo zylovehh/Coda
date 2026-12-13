@@ -52,7 +52,6 @@ struct AppDataLocation: Hashable {
 
 struct AudioStorageFile {
     let url: URL
-    let accountScope: String
 }
 
 struct DeviceStorageCapacity: Equatable {
@@ -71,7 +70,6 @@ struct DeviceStorageCapacity: Equatable {
 
 struct StorageUsageSnapshot {
     var bytes: [StorageCategory: Int64] = [:]
-    var otherAccountDownloads: Int64 = 0
     var appData: [AppDataKind: Int64] = [:]
     var device: DeviceStorageCapacity?
     var partial = false
@@ -102,7 +100,7 @@ actor StorageUsageReader {
         self.appDataLocations = appDataLocations.map { .init(kind: $0.kind, url: $0.url.standardizedFileURL) }
     }
 
-    func read(audioFiles: [AudioStorageFile], accountScope: String?) -> StorageUsageSnapshot {
+    func read(audioFiles: [AudioStorageFile]) -> StorageUsageSnapshot {
         var snapshot = StorageUsageSnapshot()
         if let values = try? volumeURL.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
            let total = values.volumeTotalCapacity, let available = values.volumeAvailableCapacity, total > 0 {
@@ -125,9 +123,8 @@ actor StorageUsageReader {
                     category = .imageCache
                 } else if musicCacheDirectories.contains(where: { Self.contains(url, in: $0) }) {
                     category = .musicCache
-                } else if let asset = assets[path] {
+                } else if assets[path] != nil {
                     category = .downloads
-                    if asset.accountScope != accountScope { snapshot.otherAccountDownloads += size }
                 } else if Self.contains(url, in: downloadDirectory), ["audio", "resume"].contains(url.pathExtension) {
                     category = .downloads
                 } else {

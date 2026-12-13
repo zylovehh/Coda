@@ -35,13 +35,11 @@ struct LocalPlaylistMergeSheet: View {
     private var shortName: String { Self.shortName(for: provider) }
 
     private static func shortName(for provider: MusicProvider?) -> String {
-        switch provider {
-        case .netease: return "网易云"
-        case .qq: return "QQ"
-        case .kugou: return "酷狗"
-        case .qishui: return "汽水"
-        case nil: return ""
-        }
+        if provider == .netease { return "网易云" }
+        if provider == .qq { return "QQ" }
+        if provider == .kugou { return "酷狗" }
+        if provider == .qishui { return "汽水" }
+        return provider?.shortName ?? ""
     }
 
     private var filteredTargets: [ProviderPlaylist] {
@@ -128,8 +126,8 @@ struct LocalPlaylistMergeSheet: View {
                 .foregroundStyle(.secondary)
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
-                    ForEach(MusicProvider.allCases) { item in
-                        let loggedIn = UnblockSessionPool.shared.hasAccount(item)
+                    ForEach(PlaylistMergeEngine.mergeProviders) { item in
+                        let loggedIn = PlaylistMergeEngine.hasAccount(item)
                         Button { pickProvider(item) } label: {
                             HStack {
                                 Text("\(Self.shortName(for: item))音乐")
@@ -266,7 +264,7 @@ struct LocalPlaylistMergeSheet: View {
 
     private func pickProvider(_ item: MusicProvider) {
         provider = item
-        guard UnblockSessionPool.shared.hasAccount(item) else {
+        guard PlaylistMergeEngine.hasAccount(item) else {
             phase = .needsLogin
             return
         }
@@ -283,31 +281,28 @@ struct LocalPlaylistMergeSheet: View {
     }
 
     private static func ownedPlaylists(for provider: MusicProvider) async throws -> [ProviderPlaylist] {
-        switch provider {
-        case .netease: return try await NeteasePlaylistMerger.ownedNeteasePlaylists()
-        case .qq: return try await QQPlaylistMerger.ownedQQPlaylists()
-        case .kugou: return try await KugouPlaylistMerger.ownedKugouPlaylists()
-        case .qishui: return try await QishuiPlaylistMerger.ownedQishuiPlaylists()
-        }
+        if provider == .netease { return try await NeteasePlaylistMerger.ownedNeteasePlaylists() }
+        if provider == .qq { return try await QQPlaylistMerger.ownedQQPlaylists() }
+        if provider == .kugou { return try await KugouPlaylistMerger.ownedKugouPlaylists() }
+        if provider == .qishui { return try await QishuiPlaylistMerger.ownedQishuiPlaylists() }
+        throw MusicProviderError.unsupported
     }
 
     private static func createPlaylist(_ provider: MusicProvider, name: String) async throws -> ProviderPlaylist {
-        switch provider {
-        case .netease: return try await NeteasePlaylistMerger.createNeteasePlaylist(name: name)
-        case .qq: return try await QQPlaylistMerger.createQQPlaylist(name: name)
-        case .kugou: return try await KugouPlaylistMerger.createKugouPlaylist(name: name)
-        case .qishui: return try await QishuiPlaylistMerger.createQishuiPlaylist(name: name)
-        }
+        if provider == .netease { return try await NeteasePlaylistMerger.createNeteasePlaylist(name: name) }
+        if provider == .qq { return try await QQPlaylistMerger.createQQPlaylist(name: name) }
+        if provider == .kugou { return try await KugouPlaylistMerger.createKugouPlaylist(name: name) }
+        if provider == .qishui { return try await QishuiPlaylistMerger.createQishuiPlaylist(name: name) }
+        throw MusicProviderError.unsupported
     }
 
     private static func merge(_ playlist: LocalPlaylist, into target: ProviderPlaylist, on provider: MusicProvider,
                               onProgress: @escaping @MainActor (Int, Int) -> Void) async throws -> PlaylistMergeOutcome {
-        switch provider {
-        case .netease: return try await NeteasePlaylistMerger.merge(playlist, into: target, onProgress: onProgress)
-        case .qq: return try await QQPlaylistMerger.merge(playlist, into: target, onProgress: onProgress)
-        case .kugou: return try await KugouPlaylistMerger.merge(playlist, into: target, onProgress: onProgress)
-        case .qishui: return try await QishuiPlaylistMerger.merge(playlist, into: target, onProgress: onProgress)
-        }
+        if provider == .netease { return try await NeteasePlaylistMerger.merge(playlist, into: target, onProgress: onProgress) }
+        if provider == .qq { return try await QQPlaylistMerger.merge(playlist, into: target, onProgress: onProgress) }
+        if provider == .kugou { return try await KugouPlaylistMerger.merge(playlist, into: target, onProgress: onProgress) }
+        if provider == .qishui { return try await QishuiPlaylistMerger.merge(playlist, into: target, onProgress: onProgress) }
+        throw MusicProviderError.unsupported
     }
 
     private func startMerge(into target: ProviderPlaylist) {

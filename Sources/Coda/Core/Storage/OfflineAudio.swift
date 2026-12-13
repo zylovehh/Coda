@@ -10,6 +10,8 @@ enum OfflineAudioError: Error, Equatable {
 
 enum OfflineAudioFormat: String, Codable, CaseIterable {
     case mp3, m4a, flac
+    /// What LX Music also saves from custom sources: ADTS AAC, Ogg and WAV.
+    case aac, ogg, wav
 
     var contentType: String {
         UTType(filenameExtension: rawValue)?.identifier ?? "public.audio"
@@ -26,6 +28,9 @@ enum OfflineAudioFormat: String, Codable, CaseIterable {
         case "audio/mp3": return self == .mp3
         case "audio/mp4", "audio/x-m4a", "video/mp4": return self == .m4a
         case "audio/flac", "audio/x-flac": return self == .flac
+        case "audio/aac", "audio/x-aac", "audio/aacp": return self == .aac
+        case "audio/ogg", "audio/x-ogg", "application/ogg": return self == .ogg
+        case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave": return self == .wav
         default: return false
         }
     }
@@ -47,6 +52,10 @@ struct OfflineAudioIdentity: Codable, Hashable {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Sources whose files count as downloads. NetEase and KuGou remain for
+    /// files downloaded before downloads moved to custom sources.
+    static let downloadSources: Set<String> = ["netease", "kugou", CustomSourceDownload.source]
+
     var scopeDirectory: String {
         SHA256.hash(data: Data(accountScope.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -60,9 +69,11 @@ struct OfflineAudioDescriptor: Codable, Equatable {
     func validate() throws {
         let validTrack = (identity.source == "netease" && identity.trackID > 0)
             || (identity.source == "kugou" && identity.trackID < 0 && identity.accountScope.hasPrefix("kugou:"))
-        guard !identity.accountScope.isEmpty, validTrack, !identity.quality.isEmpty,
-              identity.contentMD5.count == 32,
-              identity.contentMD5.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+            || (identity.source == CustomSourceDownload.source && identity.trackID != 0)
+        // Custom sources report no checksum; size, decoding and duration still apply.
+        let validChecksum = identity.source == CustomSourceDownload.source && identity.contentMD5.isEmpty
+            || (identity.contentMD5.count == 32 && identity.contentMD5.allSatisfy({ $0.isASCII && $0.isHexDigit }))
+        guard !identity.accountScope.isEmpty, validTrack, !identity.quality.isEmpty, validChecksum,
               byteCount > 0, byteCount <= 2_000_000_000,
               duration.isFinite, duration > 0 else { throw OfflineAudioError.invalidResource }
     }
@@ -83,6 +94,9 @@ struct OfflineAudioRecord: Codable {
     /// Orders the offline "recently played" list.
     var lastPlayed: Date?
     var verifiedModificationDate: Date?
+    /// The song's name in the user-visible downloads folder (Documents on
+    /// iOS). Absent for files kept in the private store, as earlier builds did.
+    var fileName: String?
     var id: String { descriptor.identity.id }
 }
 

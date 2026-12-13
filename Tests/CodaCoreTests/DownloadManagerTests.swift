@@ -74,7 +74,7 @@ private final class DownloadHarness {
          metadataFetcher: @escaping DownloadManager.MetadataFetcher = { _, _ in },
          retrySleep: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("coda-download-tests-\(UUID())")
-        fixture = try OfflineAudioFixture()
+        fixture = try OfflineAudioFixture(scope: DownloadManager.scope)
         track = try JSONDecoder().decode(Track.self, from: Data("{\"id\":1,\"name\":\"Offline fixture\",\"dt\":3000}".utf8))
         if let freeBytes {
             store = OfflineStore(directory: root.appendingPathComponent("audio"), minimumFreeBytes: 0, freeSpace: { _ in freeBytes })
@@ -84,8 +84,7 @@ private final class DownloadHarness {
         metadata = OfflineMetadataStore(directory: root.appendingPathComponent("metadata"))
         persistence = DownloadCatalogStore(directory: root.appendingPathComponent("catalog"))
         transport = FakeDownloadTransport(inbox: root.appendingPathComponent("inbox"))
-        manager = DownloadManager(store: store, metadata: metadata, persistence: persistence, transport: transport,
-                                  accountScope: "test-account", resolver: resolver ?? Self.resolve, metadataFetcher: metadataFetcher,
+        manager = DownloadManager(store: store, metadata: metadata, persistence: persistence, transport: transport, resolver: resolver ?? Self.resolve, metadataFetcher: metadataFetcher,
                                   metadataReader: metadataReader, cachedTracks: { [] }, retrySleep: retrySleep)
         manager.setNetwork(.init(connected: online, expensive: expensive, constrained: false))
     }
@@ -150,50 +149,70 @@ struct DownloadManagerTests {
         #expect(try await h.persistence.load().jobs.first?.status == .complete)
     }
 
-    @Test func activatingAnAccountPublishesAndPersistsReconciledDownloads() async throws {
+    @Test func restoringPublishesAndPersistsReconciledDownloads() async throws {
         let h = try DownloadHarness()
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
         job.descriptor = h.fixture.descriptor
-        job.status = .waitingAccount
+        job.status = .queued
         job.metadataPending = false
         let input = h.root.appendingPathComponent("completed.mp3")
         try FileManager.default.createDirectory(at: h.root, withIntermediateDirectories: true)
         try h.fixture.data.write(to: input)
         try await h.store.importDownload(at: input, descriptor: h.fixture.descriptor)
         try await h.persistence.save(DownloadCatalog(jobs: [job]))
-        h.manager.activate(accountScope: "another")
         await h.manager.start()
-        h.manager.activate(accountScope: "test-account")
-        h.manager.setNetwork(h.manager.network)
         try await waitForDownload { h.manager.jobs.first?.status == .complete && h.manager.downloadedTracks.count == 1 }
         #expect(try await h.persistence.load().jobs.first?.status == .complete)
         #expect(h.transport.started.isEmpty)
     }
 
-    @Test func cancelledMetadataWorkerCannotEraseItsReplacement() async throws {
-        let first = DownloadRestoreGate(), replacement = DownloadRestoreGate()
-        var calls = 0, firstReturned = false
-        let h = try DownloadHarness(metadataFetcher: { _, _ in
-            calls += 1
-            if calls == 1 { await first.wait(); firstReturned = true }
-            else if calls == 2 { await replacement.wait() }
-        })
-        defer { first.open(); replacement.open(); h.close() }
-        await h.enqueue()
-        try await waitForDownload { first.entered && h.transport.started.count == 1 }
-        try h.transport.finish(h.transport.started[0])
-        try await waitForDownload { h.manager.downloadedTracks.count == 1 }
-        h.manager.activate(accountScope: "another")
-        h.manager.activate(accountScope: "test-account")
-        try await waitForDownload { replacement.entered }
-        first.open()
-        try await waitForDownload { firstReturned }
-        try await Task.sleep(for: .milliseconds(30))
-        h.manager.setNetwork(h.manager.network)
-        try await Task.sleep(for: .milliseconds(30))
-        #expect(calls == 2)
-        replacement.open()
+    @Test func restoringAdoptsDownloadsSavedUnderAnAccount() async throws {
+        let h = try DownloadHarness(online: false)
+        defer { h.close() }
+        let old = try await DownloadHarness.resolve(track: h.track, quality: "exhigh", scope: "netease:42")
+        try await h.store.importFixture(h.fixture.data, descriptor: old.descriptor)
+        try await h.store.retain(id: old.descriptor.identity.id, owner: "single:1")
+        try await h.metadata.save(track: h.track, scope: "netease:42")
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        job.descriptor = old.descriptor
+        job.assetID = old.descriptor.identity.id
+        job.status = .complete
+        job.metadataPending = false
+        try await h.persistence.save(DownloadCatalog(jobs: [job]))
+        await h.manager.start()
+        #expect(h.manager.isDownloaded(trackID: 1))
+        let lease = try #require(try await h.store.acquire(accountScope: DownloadManager.scope, trackID: 1,
+                                                           preferredQuality: "exhigh"))
+        #expect(try Data(contentsOf: lease.url) == h.fixture.data)
+        try await h.store.release(lease)
+        #expect(try await h.store.availableRecords(accountScope: "netease:42").isEmpty)
+        #expect(await h.metadata.track(id: 1, scope: DownloadManager.scope) != nil)
+        let saved = try await h.persistence.load().jobs.first
+        #expect(saved?.descriptor?.identity.accountScope == DownloadManager.scope)
+        #expect(saved?.assetID == saved?.descriptor?.identity.id)
+        #expect(h.transport.started.isEmpty)
+    }
+
+    @Test func aPickedSourceStaysWithTheJobAndAnotherPickReplacesIt() async throws {
+        let h = try DownloadHarness(online: false)
+        defer { h.close() }
+        let first = CustomSourcePin(sourceID: "a", sourceName: "甲", platform: "wy", token: "flac")
+        await h.manager.enqueue(track: h.track, quality: "lossless", allowsMetered: false, pin: first)
+        #expect(h.manager.jobs.first?.pin == first)
+        #expect(try await h.persistence.load().jobs.first?.pin == first)
+        let id = try #require(h.manager.jobs.first?.id)
+        await h.manager.pause(id)
+        let second = CustomSourcePin(sourceID: "b", sourceName: "乙", platform: "tx", token: "flac")
+        await h.manager.enqueue(track: h.track, quality: "lossless", allowsMetered: false, pin: second)
+        #expect(h.manager.jobs.count == 1 && h.manager.jobs.first?.pin == second)
+        #expect(try await h.persistence.load().jobs.first?.pin == second)
+        // Catalogs written before sources could be picked still load.
+        let legacy = try JSONEncoder().encode(DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false))
+        var object = try #require(try JSONSerialization.jsonObject(with: legacy) as? [String: Any])
+        object.removeValue(forKey: "pin")
+        let decoded = try JSONDecoder().decode(DownloadJob.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(decoded.pin == nil)
     }
 
     @Test func removingAnEarlierJobDuringPreparationKeepsTheRemainingJobIdentity() async throws {
@@ -225,7 +244,7 @@ struct DownloadManagerTests {
         defer { h.close() }
         var catalog = DownloadCatalog()
         for _ in 0..<100 {
-            var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
+            var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
             job.owners = []
             job.status = .cancelled
             catalog.jobs.append(job)
@@ -261,15 +280,13 @@ struct DownloadManagerTests {
         #expect(h.manager.pendingJobsByTrackID[1] == nil)
         await h.manager.deleteLocalAudio(trackID: 1)
         #expect(!h.manager.isDownloaded(trackID: 1) && h.manager.offlineTracksByID[1] == nil)
-        h.manager.activate(accountScope: "another")
-        #expect(h.manager.jobsByTrackID.isEmpty && h.manager.downloadedTrackIDs.isEmpty)
     }
 
     @Test func failedRestorationRetainsCompletedReceiptsUntilRetry() async throws {
         let h = try DownloadHarness()
         defer { h.close() }
-        let resource = try await DownloadHarness.resolve(track: h.track, quality: "exhigh", scope: "test-account")
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
+        let resource = try await DownloadHarness.resolve(track: h.track, quality: "exhigh", scope: DownloadManager.scope)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: true)
         job.attempt = UUID()
         job.descriptor = resource.descriptor
         job.status = .downloading
@@ -427,7 +444,7 @@ struct DownloadManagerTests {
     @Test func resumedDownloadReservesOnlyMissingBytesAlongsideOtherTransfers() async throws {
         let h = try DownloadHarness(freeBytes: 80_000)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
         job.status = .paused
         job.descriptor = h.fixture.descriptor
         job.expectedBytes = h.fixture.descriptor.byteCount
@@ -455,9 +472,9 @@ struct DownloadManagerTests {
     func unusableResumeProgressStillRequiresTheFullDownloadSize(reason: String) async throws {
         let h = try DownloadHarness(freeBytes: 60_000)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
         job.status = .paused
-        job.descriptor = reason == "changed" ? try OfflineAudioFixture(.flac).descriptor : h.fixture.descriptor
+        job.descriptor = reason == "changed" ? try OfflineAudioFixture(.flac, scope: DownloadManager.scope).descriptor : h.fixture.descriptor
         job.expectedBytes = h.fixture.descriptor.byteCount
         switch reason {
         case "negative": job.receivedBytes = -1
@@ -548,14 +565,15 @@ struct DownloadManagerTests {
         #expect(!h.manager.isDownloaded(trackID: h.track.id))
     }
 
-    @Test func removingSelectedDownloadsPreservesOtherSongsAccountsAndPlayback() async throws {
+    @Test func removingSelectedDownloadsPreservesOtherSongsAndPlayback() async throws {
         let h = try DownloadHarness(online: false)
         defer { h.close() }
         let tracks = try (1...4).map { id in
             try JSONDecoder().decode(Track.self, from: Data("{\"id\":\(id),\"name\":\"Track \(id)\",\"dt\":3000}".utf8))
         }
         var descriptors: [OfflineAudioDescriptor] = []
-        for (track, scope) in tracks.prefix(3).map({ ($0, "test-account") }) + [(tracks[0], "other-account")] {
+        for track in tracks.prefix(3) {
+            let scope = DownloadManager.scope
             let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: scope)
             descriptors.append(resource.descriptor)
             let input = h.root.appendingPathComponent("input.mp3")
@@ -564,12 +582,12 @@ struct DownloadManagerTests {
             try await h.store.importDownload(at: input, descriptor: resource.descriptor)
             try await h.metadata.save(track: track, scope: scope)
             // Audio nobody owns is garbage; seed every file with an owner.
-            try await h.store.retain(id: resource.descriptor.identity.id, owner: scope == "other-account" ? "other-download" : "seed:\(track.id)")
+            try await h.store.retain(id: resource.descriptor.identity.id, owner: "seed:\(track.id)")
         }
         await h.manager.enqueue(tracks: Array(tracks.prefix(3)), owner: "playlist:a", name: "A", quality: "exhigh", allowsMetered: false)
         try await waitForDownload { h.manager.downloadedTracks.count == 3 && h.manager.pendingJobs.isEmpty }
         await h.manager.enqueue(tracks: Array(tracks.prefix(2)), owner: "playlist:b", name: "B", quality: "exhigh", allowsMetered: false)
-        let playing = try #require(try await h.store.acquire(accountScope: "test-account", trackID: 1, preferredQuality: "exhigh"))
+        let playing = try #require(try await h.store.acquire(accountScope: DownloadManager.scope, trackID: 1, preferredQuality: "exhigh"))
         var counts: [Int] = []
         let observer = h.manager.$offlineTracks.dropFirst().sink { counts.append($0.filter(\.isDownloaded).count) }
         defer { observer.cancel() }
@@ -583,9 +601,8 @@ struct DownloadManagerTests {
         #expect(h.manager.collections.first { $0.id == "playlist:b" } == nil)
         #expect(h.manager.jobs.filter { [1, 2].contains($0.track.id) }.isEmpty)
         #expect(try await h.store.record(id: descriptors[1].identity.id) == nil)
-        #expect(try await h.store.availableRecords(accountScope: "other-account").count == 1)
         #expect(try Data(contentsOf: playing.url) == h.fixture.data)
-        #expect(try await h.store.acquire(accountScope: "test-account", trackID: 1, preferredQuality: "exhigh") == nil)
+        #expect(try await h.store.acquire(accountScope: DownloadManager.scope, trackID: 1, preferredQuality: "exhigh") == nil)
         try await h.store.release(playing)
         #expect(!FileManager.default.fileExists(atPath: playing.url.path))
     }
@@ -598,12 +615,12 @@ struct DownloadManagerTests {
         }
         try FileManager.default.createDirectory(at: h.root, withIntermediateDirectories: true)
         for track in tracks {
-            let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: "test-account")
+            let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: DownloadManager.scope)
             let input = h.root.appendingPathComponent("input.mp3")
             try h.fixture.data.write(to: input)
             try await h.store.importDownload(at: input, descriptor: resource.descriptor)
             try await h.store.retain(id: resource.descriptor.identity.id, owner: "seed:\(track.id)")
-            try await h.metadata.save(track: track, scope: "test-account")
+            try await h.metadata.save(track: track, scope: DownloadManager.scope)
         }
         await h.manager.enqueue(tracks: tracks, owner: "playlist:a", name: "A", quality: "exhigh", allowsMetered: false)
         try await waitForDownload { h.manager.downloadedTracks.count == 2 && h.manager.pendingJobs.isEmpty }
@@ -617,19 +634,17 @@ struct DownloadManagerTests {
     @Test func restoringDropsCollectionsThatLostEverySongAndKeepsQueuedOnes() async throws {
         let h = try DownloadHarness(online: false)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "playlist:queued", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "playlist:queued", allowsMetered: false)
         job.status = .paused
         let collections = [
-            DownloadCollection(id: "album:9", accountScope: "test-account", name: "Gone", tracks: [h.track], savedAt: Date()),
-            DownloadCollection(id: "playlist:queued", accountScope: "test-account", name: "Queued", tracks: [h.track], savedAt: Date()),
-            DownloadCollection(id: "album:9", accountScope: "other-account", name: "Other", tracks: [h.track], savedAt: Date()),
+            DownloadCollection(id: "album:9", name: "Gone", tracks: [h.track], savedAt: Date()),
+            DownloadCollection(id: "playlist:queued", name: "Queued", tracks: [h.track], savedAt: Date()),
         ]
         try await h.persistence.save(DownloadCatalog(jobs: [job], collections: collections))
         await h.manager.start()
         #expect(h.manager.collections.map(\.id) == ["playlist:queued"])
         let saved = try await h.persistence.load()
-        #expect(saved.collections.map(\.id) == ["playlist:queued", "album:9"])
-        #expect(saved.collections.map(\.accountScope) == ["test-account", "other-account"])
+        #expect(saved.collections.map(\.id) == ["playlist:queued"])
     }
 
     @Test func removingDownloadWithoutACatalogJobStillRemovesItsAudio() async throws {
@@ -640,7 +655,7 @@ struct DownloadManagerTests {
         try h.fixture.data.write(to: input)
         try await h.store.importDownload(at: input, descriptor: h.fixture.descriptor)
         try await h.store.retain(id: h.fixture.descriptor.identity.id, owner: "download:missing-job")
-        try await h.metadata.save(track: h.track, scope: "test-account")
+        try await h.metadata.save(track: h.track, scope: DownloadManager.scope)
         await h.manager.start()
         #expect(h.manager.jobs.isEmpty && h.manager.downloadedTracks.count == 1)
         #expect(await h.manager.deleteLocalAudio(trackIDs: [1]))
@@ -655,11 +670,11 @@ struct DownloadManagerTests {
         var catalog = DownloadCatalog()
         for id in 1...600 {
             let track = try JSONDecoder().decode(Track.self, from: Data("{\"id\":\(id),\"name\":\"Track \(id)\",\"dt\":3000}".utf8))
-            let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: "test-account")
+            let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: DownloadManager.scope)
             let input = h.root.appendingPathComponent("input.mp3")
             try h.fixture.data.write(to: input)
             try await h.store.importDownload(at: input, descriptor: resource.descriptor)
-            var job = DownloadJob(scope: "test-account", track: track, quality: "exhigh", owner: "playlist:600", allowsMetered: false)
+            var job = DownloadJob(track: track, quality: "exhigh", owner: "playlist:600", allowsMetered: false)
             job.status = .complete
             job.descriptor = resource.descriptor
             job.assetID = resource.descriptor.identity.id
@@ -780,7 +795,7 @@ struct DownloadManagerTests {
         }
         try await Task.sleep(for: .milliseconds(30))
         #expect(h.manager.pendingJobs.isEmpty && h.manager.downloadedSongs().map(\.id) == [1])
-        #expect(try await h.store.availableRecords(accountScope: "test-account").count == 1)
+        #expect(try await h.store.availableRecords(accountScope: DownloadManager.scope).count == 1)
     }
 
     @Test func tasksAddedDuringBatchCleanupStartAfterCleanupFinishes() async throws {
@@ -880,7 +895,7 @@ struct DownloadManagerTests {
         #expect(calls == 2)
     }
 
-    @Test(arguments: ["pause", "cancel", "account", "metered", "shutdown", "resume"])
+    @Test(arguments: ["pause", "cancel", "metered", "shutdown", "resume"])
     func pendingRetryCannotOverrideNewerUserOrNetworkState(action: String) async throws {
         let clock = DownloadRetryClock()
         let h = try DownloadHarness(retrySleep: { await clock.sleep($0) })
@@ -894,7 +909,6 @@ struct DownloadManagerTests {
         switch action {
         case "pause": await h.manager.pause(id)
         case "cancel": await h.manager.cancel(id)
-        case "account": h.manager.activate(accountScope: "other-account")
         case "metered": h.manager.setNetwork(.init(connected: true, expensive: true, constrained: false))
         case "shutdown": h.manager.shutdown()
         default:
@@ -916,7 +930,7 @@ struct DownloadManagerTests {
     func restoredTransferReservesSpaceBeforeNewDownloadsOrCache(expensive: Bool) async throws {
         let h = try DownloadHarness(expensive: expensive, freeBytes: 180_000)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
         job.status = .downloading
         job.attempt = UUID()
         job.descriptor = h.fixture.descriptor
@@ -934,7 +948,7 @@ struct DownloadManagerTests {
         await h.manager.enqueue(track: next, quality: "exhigh", allowsMetered: true)
         try await waitForDownload { h.manager.jobs.first { $0.track.id == 2 }?.status == .failed }
         #expect(h.transport.started.isEmpty)
-        let resource = try await DownloadHarness.resolve(track: next, quality: "exhigh", scope: "test-account")
+        let resource = try await DownloadHarness.resolve(track: next, quality: "exhigh", scope: DownloadManager.scope)
         await #expect(throws: OfflineAudioError.insufficientSpace) {
             try await h.store.reserveDownload(token: "probe", bytes: resource.descriptor.byteCount)
         }
@@ -947,7 +961,7 @@ struct DownloadManagerTests {
     @Test func restorationUsesActualReceivedBytesRatherThanStaleCatalogProgress() async throws {
         let h = try DownloadHarness(freeBytes: 180_000)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
         job.status = .downloading
         job.attempt = UUID()
         job.descriptor = h.fixture.descriptor
@@ -969,7 +983,7 @@ struct DownloadManagerTests {
     @Test func restorationCancelsATransferThatNoLongerFits() async throws {
         let h = try DownloadHarness(freeBytes: 100)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
         job.status = .downloading
         job.attempt = UUID()
         job.descriptor = h.fixture.descriptor
@@ -997,14 +1011,14 @@ struct DownloadManagerTests {
             if id == 3 { json["pc"] = [:] as [String: String] }
             let track = try JSONDecoder().decode(Track.self, from: JSONSerialization.data(withJSONObject: json))
             tracks.append(track)
-            let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: "test-account")
+            let resource = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: DownloadManager.scope)
             try await h.store.importFixture(h.fixture.data, descriptor: resource.descriptor)
             try await h.store.retain(id: resource.descriptor.identity.id, owner: "download:\(id)")
-            try await h.metadata.save(track: track, scope: "test-account")
+            try await h.metadata.save(track: track, scope: DownloadManager.scope)
         }
         await h.manager.enqueue(tracks: [tracks[1], tracks[0]], owner: "playlist:9", name: "Saved", quality: "exhigh", allowsMetered: false)
         try await waitForDownload { h.manager.jobs.count == 2 && h.manager.jobs.allSatisfy { $0.status == .complete } }
-        let played = try #require(try await h.store.acquire(accountScope: "test-account", trackID: 1, preferredQuality: "exhigh"))
+        let played = try #require(try await h.store.acquire(accountScope: DownloadManager.scope, trackID: 1, preferredQuality: "exhigh"))
         try await h.store.release(played)
         await h.manager.refreshLibrary()
         #expect(h.manager.localTracks(for: .playlist(id: 9, name: "Saved")).map(\.id) == [2, 1])
@@ -1014,9 +1028,6 @@ struct DownloadManagerTests {
         #expect(h.manager.localTracks(for: .cloud).map(\.id) == [3])
         #expect(h.manager.localTracks(for: .recents).map(\.id) == [1])
         #expect(h.transport.started.isEmpty)
-        h.manager.activate(accountScope: "other-account")
-        #expect(h.manager.localTracks(for: .playlist(id: 9, name: "Saved")).isEmpty)
-        #expect(h.manager.localTracks(for: .album(id: 50, name: "Album")).isEmpty)
     }
 
     @Test func oldLibraryScanCannotMarkANewDownloadMissing() async throws {
@@ -1064,7 +1075,7 @@ struct DownloadManagerTests {
         try await waitForDownload { h.manager.offlineTracks.count == 2 }
 
         // The song's audio disappears; the next full scan must notice.
-        let lease = try #require(try await h.store.acquire(accountScope: "test-account", trackID: 1, preferredQuality: "exhigh"))
+        let lease = try #require(try await h.store.acquire(accountScope: DownloadManager.scope, trackID: 1, preferredQuality: "exhigh"))
         try await h.store.release(lease)
         try FileManager.default.removeItem(at: lease.url)
         let next = try JSONDecoder().decode(Track.self, from: Data("{\"id\":2,\"name\":\"Just downloaded\",\"dt\":3000}".utf8))
@@ -1090,7 +1101,7 @@ struct DownloadManagerTests {
         try await waitForDownload { h.transport.started.count == 1 }
         try h.transport.finish(h.transport.started[0])
         try await waitForDownload { h.manager.downloadedSongs().count == 1 }
-        let lease = try #require(try await h.store.acquire(accountScope: "test-account", trackID: 1, preferredQuality: "exhigh"))
+        let lease = try #require(try await h.store.acquire(accountScope: DownloadManager.scope, trackID: 1, preferredQuality: "exhigh"))
         try await h.store.release(lease)
         try FileManager.default.removeItem(at: lease.url)
         await h.manager.refreshLibrary()
@@ -1133,8 +1144,8 @@ struct DownloadManagerTests {
         var catalog = DownloadCatalog()
         for id in 1...3 {
             let track = try JSONDecoder().decode(Track.self, from: Data("{\"id\":\(id),\"name\":\"Track \(id)\",\"dt\":3000}".utf8))
-            var job = DownloadJob(scope: "test-account", track: track, quality: "exhigh", owner: "single:\(id)", allowsMetered: false)
-            job.descriptor = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: "test-account").descriptor
+            var job = DownloadJob(track: track, quality: "exhigh", owner: "single:\(id)", allowsMetered: false)
+            job.descriptor = try await DownloadHarness.resolve(track: track, quality: "exhigh", scope: DownloadManager.scope).descriptor
             if id == 3 { job.status = .paused }
             catalog.jobs.append(job)
         }
@@ -1351,7 +1362,7 @@ struct DownloadManagerTests {
         let wifi = DownloadNetworkState(connected: true, expensive: false, constrained: false)
         for network in [wifi, .unknown] {
             var approval: Bool?
-            MeteredDownloadCenter.shared.request(bulk: bulk, count: 1, network: network) { approval = $0 }
+            MeteredDownloadCenter.shared.confirmNetwork(bulk: bulk, count: 1, network: network) { approval = $0 }
             #expect(approval == !bulk)
             #expect(MeteredDownloadCenter.shared.prompt == nil)
         }
@@ -1394,7 +1405,7 @@ struct DownloadManagerTests {
     @Test func restoredWifiTransferCanBeResumedOnCellular() async throws {
         let h = try DownloadHarness(expensive: true)
         defer { h.close() }
-        var job = DownloadJob(scope: "test-account", track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
+        var job = DownloadJob(track: h.track, quality: "exhigh", owner: "single:1", allowsMetered: false)
         job.status = .downloading
         job.attempt = UUID()
         job.descriptor = h.fixture.descriptor
@@ -1409,23 +1420,6 @@ struct DownloadManagerTests {
         try await waitForDownload { h.transport.started.count == 1 }
         #expect(h.transport.started[0].metered)
         #expect(h.transport.started[0].token != token && h.transport.cancelled.contains(token))
-    }
-
-    @Test func enqueueCannotCrossAnAccountChangeDuringRestore() async throws {
-        let h = try DownloadHarness()
-        defer { h.close() }
-        let gate = DownloadRestoreGate()
-        h.transport.beforeRestore = { await gate.wait() }
-        let creation = Task {
-            await h.manager.enqueue(tracks: [h.track], owner: "playlist:1", name: "Saved playlist",
-                                    quality: "exhigh", allowsMetered: false)
-        }
-        try await waitForDownload { gate.entered }
-        h.manager.activate(accountScope: "other-account")
-        gate.open()
-        #expect(await creation.value == false)
-        let saved = try await h.persistence.load()
-        #expect(saved.collections.isEmpty && saved.jobs.isEmpty && h.transport.started.isEmpty)
     }
 
     @Test func reusesAudioAnotherCollectionOwnsWithoutNetwork() async throws {
@@ -1477,22 +1471,6 @@ struct DownloadManagerTests {
         try await waitForDownload { h.manager.jobs.first?.status == .complete }
     }
 
-    @Test func lateCompletionCannotCrossAccounts() async throws {
-        let h = try DownloadHarness()
-        defer { h.close() }
-        await h.enqueue()
-        try await waitForDownload { !h.transport.started.isEmpty }
-        let old = h.transport.started[0]
-        h.manager.activate(accountScope: "different-account")
-        try h.transport.finish(old)
-        try await Task.sleep(for: .milliseconds(40))
-        #expect(h.manager.jobs.isEmpty)
-        #expect(h.manager.offlineTracks.isEmpty)
-        #expect(h.transport.cancelled.contains(old.token))
-        #expect(try await h.store.availableRecords(accountScope: "different-account").isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: h.transport.inbox.appendingPathComponent("\(old.token).audio").path))
-    }
-
     @Test func cancelledResolutionDoesNotStartTransfer() async throws {
         final class Gate { var continuation: CheckedContinuation<Void, Never>? }
         let gate = Gate()
@@ -1520,8 +1498,7 @@ struct DownloadManagerTests {
         try h.transport.finish(h.transport.started[0], deliver: false)
         let transport = FakeDownloadTransport(inbox: h.transport.inbox)
         let restored = DownloadManager(store: h.store, metadata: h.metadata,
-            persistence: DownloadCatalogStore(directory: h.persistence.directory), transport: transport,
-            accountScope: "test-account", resolver: DownloadHarness.resolve, metadataFetcher: { _, _ in })
+            persistence: DownloadCatalogStore(directory: h.persistence.directory), transport: transport, resolver: DownloadHarness.resolve, metadataFetcher: { _, _ in })
         defer { restored.shutdown(); transport.continuation.finish() }
         await restored.start()
         #expect(restored.jobs.first?.status == .complete)
@@ -1580,8 +1557,7 @@ struct DownloadManagerTests {
         let server = try await AudioFixtureServer(fixture: h.fixture, mode: .sequential)
         defer { server.stop() }
         let transport = BackgroundDownloadTransport(inbox: h.root.appendingPathComponent("real-inbox"), backgroundIdentifier: nil)
-        let manager = DownloadManager(store: h.store, metadata: h.metadata, persistence: h.persistence, transport: transport,
-            accountScope: "test-account", resolver: { _, _, _ in h.fixture.resource(url: server.url) }, metadataFetcher: { _, _ in })
+        let manager = DownloadManager(store: h.store, metadata: h.metadata, persistence: h.persistence, transport: transport, resolver: { _, _, _ in h.fixture.resource(url: server.url) }, metadataFetcher: { _, _ in })
         defer { manager.shutdown(); transport.shutdown() }
         manager.setNetwork(.init(connected: true, expensive: false, constrained: false))
         await manager.enqueue(track: h.track, quality: "exhigh", allowsMetered: false)
@@ -1598,8 +1574,7 @@ struct DownloadManagerTests {
         h.manager.shutdown()
         let transport = FakeDownloadTransport(inbox: h.transport.inbox)
         let restored = DownloadManager(store: h.store, metadata: h.metadata,
-            persistence: DownloadCatalogStore(directory: h.persistence.directory), transport: transport,
-            accountScope: "test-account", resolver: DownloadHarness.resolve, metadataFetcher: { _, _ in })
+            persistence: DownloadCatalogStore(directory: h.persistence.directory), transport: transport, resolver: DownloadHarness.resolve, metadataFetcher: { _, _ in })
         defer { restored.shutdown(); transport.continuation.finish() }
         restored.setNetwork(.init(connected: true, expensive: false, constrained: false))
         await restored.start()
@@ -1611,13 +1586,13 @@ struct DownloadManagerTests {
         let h = try DownloadHarness(online: false)
         defer { h.close() }
         let cachedTrack = try JSONDecoder().decode(Track.self, from: Data("{\"id\":42,\"name\":\"Other download\",\"dt\":3000}".utf8))
-        let cachedResource = try await DownloadHarness.resolve(track: cachedTrack, quality: "exhigh", scope: "test-account")
+        let cachedResource = try await DownloadHarness.resolve(track: cachedTrack, quality: "exhigh", scope: DownloadManager.scope)
         for descriptor in [h.fixture.descriptor, cachedResource.descriptor] {
             try await h.store.importFixture(h.fixture.data, descriptor: descriptor)
         }
         try await h.store.retain(id: h.fixture.descriptor.identity.id, owner: "seed:1")
         try await h.store.retain(id: cachedResource.descriptor.identity.id, owner: "download:42")
-        try await h.metadata.save(track: cachedTrack, scope: "test-account")
+        try await h.metadata.save(track: cachedTrack, scope: DownloadManager.scope)
         await h.enqueue(owner: "playlist:1")
         try await waitForDownload { h.manager.downloadedSongs().count == 2 && h.manager.pendingJobs.isEmpty }
         #expect(h.manager.downloadedSongs(in: "playlist:1").map(\.id) == [h.track.id])

@@ -39,12 +39,7 @@ final class HomeSongSuggestionsModel: ObservableObject {
 
         @MainActor
         static func current(_ account: AccountStore) -> Context {
-            let key: String?
-            if account.provider == .netease {
-                key = account.authenticatedAccountID.map { "netease:\($0)" }
-            } else {
-                key = account.isLoggedIn ? "\(account.provider.rawValue):\(account.displayUserID)" : nil
-            }
+            let key = account.accountKey
             return .init(accountKey: key, uid: account.authenticatedAccountID,
                          likedIDs: key == nil ? [] : account.likedTrackIDs.sorted())
         }
@@ -118,7 +113,7 @@ final class HomeSongSuggestionsModel: ObservableObject {
         guard !ids.isEmpty else { return ([], false) }
         return await withTaskGroup(of: (Int, [Track]?).self) { group in
             for (index, id) in ids.enumerated() {
-                group.addTask { (index, try? await NeteaseAPI.similarSongs(id: id, limit: 12)) }
+                group.addTask { (index, try? await MusicLibrary.similarSongs(id: id, limit: 12)) }
             }
             var results: [Int: [Track]] = [:]
             for await (index, tracks) in group {
@@ -131,100 +126,16 @@ final class HomeSongSuggestionsModel: ObservableObject {
     private static func songSuggestions(context: Context, currentTrack: Track?) async -> (seed: Track?, tracks: [Track], failed: Bool) {
         var source = currentTrack
         if source == nil, context.accountKey != nil {
-            source = try? await NeteaseAPI.playRecords(uid: context.uid ?? 0, week: true).first?.song
+            source = try? await MusicLibrary.playRecords(uid: context.uid ?? 0, week: true).first?.song
         }
         if source == nil, let id = context.likedIDs.first {
-            source = try? await NeteaseAPI.songDetails(ids: [id]).songs.first
+            source = try? await MusicLibrary.songDetails(ids: [id]).songs.first
         }
         guard let source else { return (nil, [], false) }
         do {
-            return (source, try await NeteaseAPI.similarSongs(id: source.id, limit: 12), false)
+            return (source, try await MusicLibrary.similarSongs(id: source.id, limit: 12), false)
         } catch {
             return (source, [], true)
         }
     }
-}
-
-struct HomeSongRecommendationLists: View {
-    @EnvironmentObject private var account: AccountStore
-    private let player = PlayerService.shared
-    @Environment(\.openLogin) private var openLogin
-    @Environment(\.openDestination) private var openDestination
-    @ObservedObject var model: HomeSongSuggestionsModel
-
-    /// Sorting the liked library is only needed to start a request, never to render.
-    private var needsLogin: Bool { !account.isLoggedIn }
-
-    private var context: HomeSongSuggestionsModel.Context { .current(account) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
-            likedList
-            songList
-        }
-    }
-
-    private var likedList: some View {
-        recommendationList(title: String(localized: "根据你喜爱的歌曲推荐"), tracks: model.likedTracks,
-                           error: model.likedError,
-                           emptyText: needsLogin ? String(localized: "登录后发现你喜欢的音乐") : String(localized: "收藏一些喜欢的歌曲，发现更多相似音乐"),
-                           needsLogin: needsLogin)
-    }
-
-    private var songList: some View {
-        recommendationList(title: model.seed.map { String(localized: "根据「\($0.name)」为你推荐") }
-                           ?? String(localized: "根据歌曲为你推荐"), tracks: model.songTracks,
-                           error: model.songError, emptyText: String(localized: "播放一首歌曲，发现更多相似音乐"), destination: .song)
-    }
-
-    private func recommendationList(title: String, tracks: [Track], error: String?, emptyText: String,
-                                    destination: HomeRecommendationPage = .liked, needsLogin: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SectionHeader(title: LocalizedStringKey(title), action: {
-                openDestination(.homeRecommendation(destination))
-            })
-                .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
-                .padding(.bottom, HomeLayout.headerSpacing)
-                .padding(.horizontal, Theme.Layout.contentInset)
-            Rectangle()
-                .fill(Color.primary.opacity(0.08))
-                .frame(height: 0.5)
-                .padding(.bottom, Theme.Spacing.control)
-                .padding(.horizontal, Theme.Layout.contentInset)
-            if model.isLoading || !model.hasCompletedLoad {
-                MusicLibraryLoadingView(rowsPerColumn: 3, scrollsHorizontally: true,
-                                        showsHorizontalPanel: false,
-                                        horizontalInset: Theme.Layout.trackListInset,
-                                        fixedColumnWidth: Theme.Layout.homeSongColumnWidth)
-            } else if !tracks.isEmpty {
-                MusicTrackPanel(tracks: tracks, scrollsHorizontally: true,
-                                horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset, fixedColumnWidth: Theme.Layout.homeSongColumnWidth, showsHorizontalPanel: false,
-                                showsRowSeparators: false)
-            } else {
-                recommendationContents(tracks: tracks, error: error, emptyText: emptyText, needsLogin: needsLogin)
-                    .padding(Theme.Spacing.component)
-                    .padding(.horizontal, Theme.Layout.contentInset)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-    }
-
-    @ViewBuilder
-    private func recommendationContents(tracks: [Track], error: String?, emptyText: String,
-                                         needsLogin: Bool) -> some View {
-        if needsLogin {
-            HomeLoginPrompt(message: String(localized: "根据你收藏的歌曲推荐相似音乐"), minHeight: 216)
-        } else {
-            VStack(spacing: Theme.Spacing.control) {
-                    Text(error ?? emptyText)
-                        .font(Theme.Typography.secondary).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    if error != nil {
-                        Button("重试") { Task { await model.load(context: context, currentTrack: player.currentTrack) } }
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 216)
-        }
-    }
-
 }

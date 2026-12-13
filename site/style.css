@@ -94,6 +94,8 @@ code {
 .nav-links { display: flex; gap: 24px; margin-right: auto; }
 .nav-links a { color: var(--muted); text-decoration: none; font-size: 15px; }
 .nav-links a:hover { color: var(--text); }
+.nav-actions { display: flex; gap: 10px; }
+.nav-actions .btn { white-space: nowrap; }
 
 /* 首屏 */
 .hero {
@@ -158,32 +160,6 @@ code {
 .section-head h2 { font-size: clamp(28px, 4vw, 40px); line-height: 1.2; margin: 0 0 12px; letter-spacing: -0.01em; }
 .section-head p { color: var(--muted); font-size: 17px; margin: 0; }
 
-/* 功能 */
-.features {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 20px;
-}
-.feature {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 28px;
-}
-.feature-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-  font-size: 20px;
-  margin-bottom: 16px;
-}
-.feature h3 { margin: 0 0 6px; font-size: 18px; }
-.feature p { margin: 0; color: var(--muted); font-size: 15px; }
-
 /* 截图 */
 .tabs {
   display: flex;
@@ -238,6 +214,35 @@ code {
 .install-card li + li { margin-top: 6px; }
 .install-card .btn { margin-top: auto; align-self: flex-start; }
 
+/* 交流群：二维码始终保持白底，深色模式下也能扫描 */
+.community-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 32px;
+  max-width: 340px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+}
+.community-card img { width: 240px; border-radius: 12px; background: #fff; }
+
+/* 捐赠：两张收款码同一版式，图片自带白底 */
+.donate { display: flex; flex-wrap: wrap; justify-content: center; gap: 20px; }
+.donate-card {
+  width: min(100%, 300px);
+  margin: 0;
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.donate-card img { width: 100%; border-radius: 12px; background: #fff; }
+.donate-card figcaption { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 16px; font-weight: 600; }
+.donate-card i { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
+
 /* 页脚 */
 .footer { border-top: 1px solid var(--border); padding: 32px 0; font-size: 14px; color: var(--muted); }
 .footer-inner { display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
@@ -255,7 +260,6 @@ code {
   .hero-icon { margin-inline: auto; }
   .lead { margin-inline: auto; }
   .cta { justify-content: center; }
-  .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .gallery-phone { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .section { padding: 72px 0; }
 }
@@ -266,13 +270,20 @@ code {
   .nav-inner { gap: 16px; }
   .nav-links { display: none; }
   .brand { margin-right: auto; }
-  .features, .install, .gallery-wide { grid-template-columns: 1fr; }
+  .nav-actions { gap: 8px; }
+  .nav-actions .btn { padding: 7px 12px; }
+  .install, .gallery-wide { grid-template-columns: 1fr; }
   .gallery .span-2 { grid-column: auto; }
   .services-inner { justify-content: center; gap: 12px; }
   .services ul { justify-content: center; gap: 8px 24px; }
   .services-label { width: 100%; text-align: center; }
-  .feature, .install-card { padding: 24px; }
+  .install-card { padding: 24px; }
   .section-head { margin-bottom: 40px; }
+}
+
+/* 最窄的手机：顶栏只留图标，给两个按钮让位 */
+@media (max-width: 360px) {
+  .brand span { display: none; }
 }
 
 /* ===== 功能大板块 ===== */
@@ -321,23 +332,9 @@ code {
   -webkit-backdrop-filter: blur(12px);
 }
 .chips i { width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
-.showcase-visual img {
-  width: min(100%, 340px);
-  margin: 0 auto;
-  filter: drop-shadow(0 30px 50px rgba(0, 0, 0, 0.35));
-}
-
-/* 多平台：宽屏文案在左、四台手机横排在右；窄屏上下堆叠 */
-.showcase-platforms .showcase-inner { grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 48px; }
-.showcase-visual-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
-  width: 100%;
-  max-width: 640px;
-  margin: 0 auto;
-}
-.showcase-visual-grid img { width: 100%; filter: drop-shadow(0 16px 28px rgba(0, 0, 0, 0.28)); }
+/* Cover Flow：文案在左、横屏录屏在右 */
+.showcase-coverflow .showcase-inner { grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 48px; }
+.showcase-visual-flow { width: 100%; max-width: 720px; margin: 0 auto; }
 
 @media (max-width: 900px) {
   .showcase { padding: 80px 0; }
@@ -345,13 +342,10 @@ code {
   .showcase-reverse .showcase-copy { order: 0; }
   .showcase-copy > p { margin-inline: auto; }
   .chips { justify-content: center; }
-  .showcase-visual img { width: min(70%, 300px); }
-  .showcase-visual-grid img { width: 100%; }
-  .showcase-platforms .showcase-inner { grid-template-columns: minmax(0, 1fr); }
+  .showcase-coverflow .showcase-inner { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 600px) {
   .showcase-copy > p { font-size: 16px; }
-  .showcase-visual-grid { gap: 10px; }
   .chips li { font-size: 14px; padding: 6px 12px; }
 }
 
@@ -387,6 +381,15 @@ code {
   height: 100%;
   pointer-events: none;
   filter: drop-shadow(0 16px 28px rgba(0, 0, 0, 0.28));
+}
+/* 横置外壳：外壳图顺时针转 90°，屏幕区域随之换算（外壳 1492×752） */
+.live-phone-landscape { aspect-ratio: 1492 / 752; }
+.live-phone-landscape .live-screen {
+  left: 1.944%;
+  top: 5.984%;
+  width: 96.113%;
+  height: 87.899%;
+  border-radius: 6.764% / 14.675%;
 }
 @media (max-width: 900px) {
   .showcase-lyrics .showcase-inner { grid-template-columns: 1fr; gap: 48px; }

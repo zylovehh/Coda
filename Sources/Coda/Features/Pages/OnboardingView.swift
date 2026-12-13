@@ -8,14 +8,16 @@ struct OnboardingView: View {
     var steps: [Step] = [.disclaimer, .signIn]
     /// Called when the disclaimer is accepted, before moving on.
     var onAcceptDisclaimer: () -> Void = {}
-    /// Quits the app on first launch; the preview only closes.
+    /// Quits the app on first launch.
     var onDeclineDisclaimer: (() -> Void)? = nil
     var onFinish: () -> Void
+    /// The step and the sign-in belong to the presenter: iOS rebuilds the
+    /// sheet's content when the app comes back from another app.
+    @Binding var index: Int
+    @ObservedObject var login: PlatformLoginSession
 
     @ObservedObject private var account = AccountStore.shared
     @ObservedObject private var manager = MusicAccountManager.shared
-    @State private var loginProvider: MusicProvider?
-    @State private var index = 0
 
     private var current: Step { steps.indices.contains(index) ? steps[index] : .signIn }
 
@@ -54,14 +56,9 @@ struct OnboardingView: View {
         .frame(width: 480, height: 640)
         #endif
         .interactiveDismissDisabled()
-        .sheet(item: $loginProvider) { provider in
-            LoginSheet(addingProvider: provider)
-                .environmentObject(account)
-        }
         // Signing in activates the new account; the guide is done.
         .onChange(of: account.isLoggedIn) { loggedIn in
             guard loggedIn, current == .signIn else { return }
-            loginProvider = nil
             onFinish()
         }
     }
@@ -74,63 +71,47 @@ struct OnboardingView: View {
         }
     }
 
+    /// The same platform switcher and QR as the login sheet, inline under the welcome.
     private var signInPage: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 24)
-            appIcon
-                .resizable()
-                .scaledToFit()
-                .frame(width: 84, height: 84)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
-                .accessibilityHidden(true)
-            Text("欢迎使用 Coda")
-                .font(.system(size: 28, weight: .bold))
-                .padding(.top, 20)
-            Text("登录音乐平台账号，同步歌单、每日推荐和会员音质。之后可在设置中添加更多账号并随时切换。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 8)
-                .padding(.horizontal, 8)
+        ScrollView {
+            VStack(spacing: 0) {
+                appIcon
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+                    .accessibilityHidden(true)
+                Text("欢迎使用 Coda")
+                    .font(.system(size: 26, weight: .bold))
+                    .padding(.top, 14)
+                Text("登录音乐平台账号，集中管理各平台的歌单与收藏，获取每日推荐和个性化歌单。之后可在设置中添加更多账号并随时切换。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 8)
 
-            VStack(spacing: 10) {
-                ForEach(MusicProvider.allCases) { provider in
-                    Button { loginProvider = provider } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "person.crop.circle.badge.plus")
-                                .font(.system(size: 20))
-                                .foregroundStyle(Theme.accent)
-                            Text("登录\(provider.name)")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        .padding(.horizontal, 16)
-                        .frame(height: 52)
-                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.quaternary.opacity(0.6)))
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+                // Adds the scanned account; signing in flips isLoggedIn, which finishes the guide.
+                PlatformLoginPanel(initialProvider: MusicProvider.allCases.first ?? .netease, addsAccount: true,
+                                   session: login)
+                    .frame(maxWidth: 340)
+                    .padding(.top, 20)
                     .disabled(manager.isSwitching)
-                }
-            }
-            .padding(.top, 28)
 
-            Spacer(minLength: 24)
-            Button("稍后再说", action: onFinish)
-                .buttonStyle(.plain)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 24)
+                Button("稍后再说", action: onFinish)
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 20)
+                    .disabled(login.isSaving)
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .frame(maxWidth: 440)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 24)
-        .frame(maxWidth: 440)
-        .frame(maxWidth: .infinity)
     }
 
     private var appIcon: Image {
@@ -151,6 +132,8 @@ struct FirstLaunchOnboarding: ViewModifier {
     @AppStorage(Disclaimer.acceptedVersionKey) private var acceptedDisclaimer = 0
     @State private var steps: [OnboardingView.Step] = []
     @State private var isPresented = false
+    @State private var stepIndex = 0
+    @StateObject private var login = PlatformLoginSession()
 
     func body(content: Content) -> some View {
         content
@@ -166,13 +149,19 @@ struct FirstLaunchOnboarding: ViewModifier {
                 steps = pending
                 isPresented = !pending.isEmpty
             }
-            .sheet(isPresented: $isPresented) {
+            .sheet(isPresented: $isPresented, onDismiss: { login.end() }) {
                 OnboardingView(steps: steps,
                                onAcceptDisclaimer: { acceptedDisclaimer = Disclaimer.version },
                                onDeclineDisclaimer: declineHandler,
-                               onFinish: { completed = true; isPresented = false })
+                               onFinish: finish, index: $stepIndex, login: login)
                     .environmentObject(account)
             }
+            .onChange(of: login.isFinished) { if $0 { finish() } }
+    }
+
+    private func finish() {
+        completed = true
+        isPresented = false
     }
 
     /// Declining quits. iOS has no public quit API: return to the Home Screen
