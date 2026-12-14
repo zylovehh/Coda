@@ -853,7 +853,7 @@ struct MainWindow: View {
                 pushOnActiveTab(.playlist(id))
             case .daily:
                 pushOnActiveTab(.daily)
-            case .likedSongs, .settings, .fm:
+            case .likedSongs, .settings, .fm, .localPlaylist:
                 pushOnActiveTab(destination)
             }
         } else {

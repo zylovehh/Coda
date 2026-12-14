@@ -97,6 +97,8 @@ enum ListeningModeIcons {
     }
 
     #if os(macOS)
+    @MainActor static var cachedThumbnails: [String: CGImage]?
+    static func loadThumbnails() async -> [String: CGImage] { await thumbnails.value }
     static let thumbnails = Task.detached(priority: .userInitiated) {
         var images: [String: CGImage] = [:]
         for url in resourceURLs {
